@@ -1,0 +1,47 @@
+{
+  "name": "@cognitive-proof/credo-cawg",
+  "version": "0.1.0",
+  "description": "The wallet side of CAWG Certificate Enrollment 1.0 and CAWG Sign-off 1.0 over DIDComm v2, as Credo modules for React Native and Node",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Cognitive-Proof/credo-cawg.git"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "cbor-x": "^1.6.8"
+  },
+  "peerDependencies": {
+    "@credo-ts/core": "0.8.0-alpha-20261203095846",
+    "@credo-ts/didcomm": "0.8.0-alpha-20261203095846"
+  },
+  "devDependencies": {
+    "@credo-ts/core": "0.8.0-alpha-20261203095846",
+    "@credo-ts/didcomm": "0.8.0-alpha-20261203095846",
+    "@types/node": "^22.20.8",
+    "reflect-metadata": "0.2.2",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

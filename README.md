@@ -1,0 +1,86 @@
+# credo-cawg
+
+The wallet side of two CAWG protocols over DIDComm v2, as [Credo](https://github.com/openwallet-foundation/credo-ts)
+modules:
+
+- **CAWG Certificate Enrollment 1.0**: the wallet makes an Ed25519 key, proves it holds it, and gets an X.509
+  certificate from a CAWG certificate authority. It can answer with an emailed code or by having the person confirm
+  the key's fingerprint on the CA's website.
+- **CAWG Sign-off 1.0**: with that certificate, a person signs off on an asset (`direct`), grants an agent the right to
+  sign for them (`delegate`), or the wallet signs as that agent (`delegated`).
+
+It has no screens. It works in React Native and in Node: keys and signatures go through the agent's own key manager, and
+certificates, grants and signed assets are kept in its generic records. The specifications are in
+[did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron/tree/main/docs/protocols).
+
+Not included: the other side (a certificate authority, or a service that asks for sign-offs), building or reading C2PA
+manifests, and showing or storing anything beyond the records above. These are drafts, so expect changes.
+
+## Add it to an agent
+
+Credo is a peer dependency, pinned to the prerelease it is tested with. The agent needs DIDComm v2
+turned on, and a WebSocket outbound transport: a sign-off's later messages arrive on the socket the wallet opened.
+
+```ts
+import { CawgSignoffModule, CertEnrollModule } from '@cognitive-proof/credo-cawg'
+
+const modules = {
+  didcomm: new DidCommModule({ didcommVersions: ['v1', 'v2'] /* … */ }),
+  cawgCertEnroll: new CertEnrollModule(),
+  cawgSignoff: new CawgSignoffModule(),
+}
+```
+
+`isCertEnrollInvitationUrl(url)` and `isSignoffInvitationUrl(url)` tell which exchange a scanned invitation starts.
+
+## Get a certificate
+
+```ts
+import { CertEnrollment, findCawgCertificates } from '@cognitive-proof/credo-cawg'
+
+const { enrollment, step } = await CertEnrollment.start(agent.context, {
+  invitationUrl,
+  email: 'person@example.com',
+  acceptedRoots: [rootFingerprint], // base64url(SHA-256(DER)) of each CA root the wallet trusts
+})
+if (step.step === 'code') {
+  const next = await enrollment.submitCode(codeThePersonTyped) // 'issued', or 'code' again with `retry`
+} else if (step.step === 'confirm') {
+  show(step.fingerprint) // the person compares it with the CA's website and confirms there
+  await enrollment.waitForIssue()
+}
+await enrollment.close() // also after an error: removes the connection, and the key if it wasn't certified
+const certificates = await findCawgCertificates(agent.context)
+```
+
+The issued chain is checked (the key, the email, the validity, the root) before it is acknowledged and stored; a chain
+that fails is refused.
+
+## Sign off
+
+```ts
+import { CawgSignoff, SignoffError } from '@cognitive-proof/credo-cawg'
+
+const signoff = await CawgSignoff.start(agent.context, { invitationUrl }) // throws SignoffError if the wallet refuses
+show(signoff.mode, signoff.request) // what is asked, in full: the person decides on this
+const outcome = await signoff.approve() // or signoff.decline()
+```
+
+`CawgSignoff` checks what the requester sends at each step, including the exact bytes it is asked to sign. It cannot check
+that the person understood: show the whole request before calling `approve`.
+
+Grants stay active after the exchange. `findGrants(context)` lists them, `revokeGrant(context, grantId)` revokes one, and
+the agent emits `SIGNOFF_GRANT_CHANGED_EVENT` when one is used or revoked. `findSignedAssets(context)` lists what the
+wallet signed.
+
+## Develop
+
+```sh
+npm install
+npm run typecheck
+npm test
+npm run build
+```
+
+The tests here cover the messages, the checks and the credentials with a key manager made in the test. The full
+exchanges, against a real certificate authority and a real requester, run in Bifold's `e2e/didcomm-v2`.
