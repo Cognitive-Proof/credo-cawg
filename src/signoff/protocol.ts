@@ -36,6 +36,8 @@ export const SignoffProblem = {
   unsupportedMode: 'e.p.msg.cawg-signoff.unsupported-mode',
   tooLarge: 'e.p.msg.cawg-signoff.too-large',
   timeout: 'e.p.msg.cawg-signoff.timeout',
+  /** The requester could not make the signed asset. */
+  signingFailed: 'e.p.me.cawg-signoff.signing-failed',
 } as const
 
 export type SignoffMode = 'direct' | 'delegate' | 'delegated'
@@ -46,6 +48,7 @@ export const DELEGATION_TYPE = 'CawgDelegationCredential'
 export const DELEGATION_CONTEXT = 'https://cawg.io/delegation/v1'
 export const DELEGATION_LABEL = 'cawg.delegation'
 export const CONSENT_LABEL = 'cawg.consent'
+export const REGISTRY_LABEL = 'cawg.registry'
 export const DELEGATION_EVIDENCE = 'DelegationEvidence'
 
 export type Json = Record<string, unknown>
@@ -78,6 +81,9 @@ export interface DelegationRequest {
 export interface AnnouncedAssertion {
   label: string
   summary: string
+  /** What the assertion says. The wallet shows it, and checks the assertion's bytes against it before it signs.
+   *  Required for `cawg.registry`. */
+  content?: unknown
 }
 
 /** A `request` body, with the attachments the wallet uses. */
@@ -103,6 +109,17 @@ export interface SignoffRequest {
   agreement?: { salt: string; agreement: unknown }
   /** `delegated`: the delegation credential the agent signs under. */
   delegation?: Json
+}
+
+/** The URLs of a `cawg.registry` assertion's registries: what a wallet shows for it. Throws if it isn't one. */
+export function registryUrls(content: unknown): string[] {
+  const registries = (content as { registries?: unknown } | null | undefined)?.registries
+  if (!Array.isArray(registries) || registries.length === 0) throw new Error('`cawg.registry` lists no registries')
+  return registries.map((registry) => {
+    const url = (registry as { url?: unknown } | null)?.url
+    if (typeof url !== 'string' || !/^https?:\/\/\S+$/.test(url)) throw new Error('`cawg.registry` has a registry without a URL')
+    return url
+  })
 }
 
 /** The goal code of the out-of-band invitation in `url` (its `_oob` or `oob` parameter), read without Credo. */

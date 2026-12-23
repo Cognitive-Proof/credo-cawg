@@ -87,6 +87,27 @@ async function expectRefusal(promise: Promise<unknown>, code: string, message?: 
   if (message) expect((error as SignoffRefusal).message).toMatch(message)
 }
 
+describe('a request that announces cawg.registry', () => {
+  const announce = (content?: unknown) =>
+    checkRequest(
+      agentContext,
+      { ...base, assertions: [...base.assertions, { label: 'cawg.registry', summary: 'A film', content }] },
+      self,
+      { invitationId: 'inv-1', now: NOW }
+    )
+
+  test('passes with its content', async () => {
+    await expect(announce({ registries: [{ url: 'https://films.example/f/1' }] })).resolves.toBeUndefined()
+  })
+
+  test.each([undefined, {}, { registries: [] }, { registries: [{}] }, { registries: [{ url: 'javascript:1' }] }])(
+    'is refused with %j',
+    async (content) => {
+      await expect(announce(content)).rejects.toMatchObject({ code: SignoffProblem.payloadMismatch })
+    }
+  )
+})
+
 describe('every request', () => {
   test('a well-formed direct request passes', async () => {
     await expect(check(base)).resolves.toBeUndefined()

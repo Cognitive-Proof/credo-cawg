@@ -21,6 +21,8 @@ export interface SignerPayloadInfo {
   sigType: string
   /** The labels of the referenced assertions. */
   referenced: string[]
+  /** The same references, with their hashes. */
+  references: { label: string; alg?: string; hash?: Uint8Array }[]
   /** `x5chain` from the protected header, DER, leaf first. */
   x5chain?: Uint8Array[]
   /** `alg` from the protected header. */
@@ -75,11 +77,16 @@ export function decodeSigStructure(toBeSigned: Uint8Array): SignerPayloadInfo {
   if (typeof sigType !== 'string' || !Array.isArray(refs)) {
     throw new Error('signer_payload is missing sig_type or referenced_assertions')
   }
-  const referenced = refs.map((r) => {
+  const references = refs.map((r) => {
     const url = String(field(r, 'url') ?? '')
     const i = url.lastIndexOf('c2pa.assertions/')
     if (i < 0) throw new Error(`unexpected assertion url ${url}`)
-    return url.slice(i + 'c2pa.assertions/'.length)
+    const alg = field(r, 'alg')
+    return {
+      label: url.slice(i + 'c2pa.assertions/'.length),
+      alg: alg === undefined ? undefined : String(alg),
+      hash: asBytes(field(r, 'hash')),
+    }
   })
   const role = field(payload, 'role')
   if (role !== undefined && (!Array.isArray(role) || !role.every((r) => typeof r === 'string'))) {
@@ -87,7 +94,8 @@ export function decodeSigStructure(toBeSigned: Uint8Array): SignerPayloadInfo {
   }
   return {
     sigType,
-    referenced,
+    referenced: references.map((r) => r.label),
+    references,
     x5chain,
     alg,
     roles: (role as string[] | undefined) ?? [],

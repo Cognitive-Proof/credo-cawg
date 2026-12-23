@@ -31,6 +31,7 @@ import {
   type SignoffRequest,
   SignoffProblem,
 } from './protocol.js'
+import { checkAssertion } from './checkedAssertions.js'
 import { checkSigStructure, confirmIdentityAssertion, decodeSigStructure, type SignerPayloadInfo } from './sigStructure.js'
 import { saveSignedAsset, type SignedAsset } from './signed.js'
 
@@ -336,6 +337,15 @@ export class CawgSignoff {
       })
     } catch (error) {
       return this.refuse(SignoffProblem.payloadMismatch, (error as Error).message)
+    }
+    try {
+      for (const { label, content } of this.request.assertions) {
+        if (content === undefined) continue
+        const attached = message.attachment(label)?.data.base64
+        checkAssertion(info, label, content, attached ? TypedArrayEncoder.fromBase64(attached) : undefined)
+      }
+    } catch (error) {
+      return this.refuse(SignoffProblem.assertionMismatch, (error as Error).message)
     }
     const signature = await this.signer.sign(toBeSigned)
     this.signedPayload = { info, signature }

@@ -18,11 +18,11 @@ import {
   type DidCommV2PlaintextMessage,
   getOutboundDidCommMessageContext,
   parseMessageType,
-  ReturnRouteTypes,
 } from '@credo-ts/didcomm'
 
 import { PROBLEM_REPORT_TYPE } from '../cert-enroll/protocol.js'
 import { findGrants, type SignoffGrant, updateGrant } from './grants.js'
+import { SignoffOutboundMessage } from './outbound.js'
 import {
   type AnnouncedAssertion,
   type AssetInfo,
@@ -31,7 +31,8 @@ import {
   SIGNOFF_TYPES,
 } from './protocol.js'
 
-abstract class SignoffInboundMessage extends DidCommMessage {
+/** A Sign-off message from the other side. */
+export abstract class SignoffInboundMessage extends DidCommMessage {
   public constructor() {
     super()
     Object.assign(this, { supportedDidCommVersions: ['v2'] })
@@ -109,22 +110,6 @@ export interface SignoffRevokeMessage {
 export class SignoffRevokeMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.revoke)
   public readonly type = SignoffRevokeMessage.type.messageTypeUri
-}
-
-/** A message given as its complete v2 plaintext: Credo sends it as it is. */
-class SignoffOutboundMessage extends DidCommMessage {
-  public constructor(private readonly plaintext: DidCommV2PlaintextMessage) {
-    super()
-    Object.assign(this, { supportedDidCommVersions: ['v2'] })
-    this.id = plaintext.id
-    ;(this as { type: string }).type = plaintext.type
-    // Credo keeps the WebSocket open only for a message that asks for return routing
-    if (plaintext.return_route === 'all') this.setReturnRouting(ReturnRouteTypes.all)
-  }
-
-  public toV2Plaintext(): DidCommV2PlaintextMessage {
-    return JSON.parse(JSON.stringify(this.plaintext)) as DidCommV2PlaintextMessage
-  }
 }
 
 /** What the requester sent in an exchange, on a connection. */

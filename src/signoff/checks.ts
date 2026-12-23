@@ -12,6 +12,8 @@ import {
   type Json,
   MAX_DELEGATION_DAYS,
   MAX_THUMBNAIL_BYTES,
+  REGISTRY_LABEL,
+  registryUrls,
   type Scope,
   type SignoffRequest,
   SignoffProblem,
@@ -98,6 +100,13 @@ export async function checkRequest(
   }
   if (!request.x509.accepted_roots?.includes(self.rootFingerprint)) {
     throw new SignoffRefusal(SignoffProblem.untrustedCert, "the requester does not accept this wallet's CAWG root")
+  }
+  for (const { content } of request.assertions.filter((a) => a.label === REGISTRY_LABEL)) {
+    try {
+      registryUrls(content)
+    } catch (error) {
+      throw new SignoffRefusal(SignoffProblem.payloadMismatch, (error as Error).message)
+    }
   }
   if (!request.challenge) throw new SignoffRefusal(SignoffProblem.invalidChallenge, 'the request has no challenge')
   if (request.thumbnail && base64Bytes(request.thumbnail.base64) > MAX_THUMBNAIL_BYTES) {

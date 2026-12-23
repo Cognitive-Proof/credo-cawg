@@ -1,19 +1,20 @@
 # credo-cawg
 
-The wallet side of two CAWG protocols over DIDComm v2, as [Credo](https://github.com/openwallet-foundation/credo-ts)
-modules:
+Two CAWG protocols over DIDComm v2, as [Credo](https://github.com/openwallet-foundation/credo-ts) modules: the wallet's
+side of both, and the requester's side of a direct sign-off.
 
 - **CAWG Certificate Enrollment 1.0**: the wallet makes an Ed25519 key, proves it holds it, and gets an X.509
   certificate from a CAWG certificate authority. It can answer with an emailed code or by having the person confirm
   the key's fingerprint on the CA's website.
 - **CAWG Sign-off 1.0**: with that certificate, a person signs off on an asset (`direct`), grants an agent the right to
-  sign for them (`delegate`), or the wallet signs as that agent (`delegated`).
+  sign for them (`delegate`), or the wallet signs as that agent (`delegated`). A service can also use it to ask for a
+  `direct` sign-off.
 
 It has no screens. It works in React Native and in Node: keys and signatures go through the agent's own key manager, and
 certificates, grants and signed assets are kept in its generic records. The specifications are in
 [did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron/tree/main/docs/protocols).
 
-Not included: the other side (a certificate authority, or a service that asks for sign-offs), building or reading C2PA
+Not included: a certificate authority, asking for the `delegate` and `delegated` modes, building or reading C2PA
 manifests, and showing or storing anything beyond the records above. These are drafts, so expect changes.
 
 ## Add it to an agent
@@ -73,6 +74,52 @@ Grants stay active after the exchange. `findGrants(context)` lists them, `revoke
 the agent emits `SIGNOFF_GRANT_CHANGED_EVENT` when one is used or revoked. `findSignedAssets(context)` lists what the
 wallet signed.
 
+When the request announces a `cawg.registry` assertion, show the URLs in it: `registryUrls(assertion.content)`. The wallet
+refuses a request that announces one without its content, and before it signs it checks that the assertion's bytes hash to
+what it is signing and say what the person was shown.
+
+## Ask for a sign-off
+
+A service that signs C2PA manifests asks a person's wallet for the CAWG identity assertion's signature. Its agent needs
+DIDComm v2, a WebSocket inbound transport that wallets can reach (`DidCommWsInboundTransport` from `@credo-ts/node`), and
+`autoCreateConnectionOnFirstMessage`.
+
+```ts
+import { CawgSignoffRequester, CawgSignoffRequesterModule } from '@cognitive-proof/credo-cawg'
+
+const modules = { didcomm, cawgSignoffRequester: new CawgSignoffRequesterModule() }
+
+const signoff = await CawgSignoffRequester.create(agent.context, {
+  label: 'Film Registry',
+  goal: 'Sign a video',
+  domain: 'https://films.example/sign-off', // where the invitation's URL points
+  purpose: 'Sign clip.mp4 as “Tide Lines”',
+  requesterDid: 'did:web:films.example',
+  asset: { format: 'video/mp4', sha256, title: 'clip.mp4' },
+  assertions: [
+    { label: 'c2pa.actions.v2', summary: 'Opened' },
+    { label: 'cawg.registry', summary: 'Belongs to a film', content: registryAssertion },
+  ],
+  role: ['cawg.creator'],
+  acceptedRoots, // the CAWG roots, DER
+})
+showQrCode(signoff.invitationUrl)
+try {
+  await signoff.connected()
+  const signer = await signoff.consent() // who approved: certificate chain, public key, emails
+  // In the C2PA library's callback, with its COSE Sig_structure and the bytes of each assertion that has `content`:
+  const signature = await signoff.sign(toBeSigned, { 'cawg.registry': assertionBytes })
+  // Validate the signed file, then:
+  await signoff.ack({ asset, manifestLabel, identity })
+} catch (error) {
+  await signoff.fail(error) // tells the wallet
+}
+```
+
+An exchange is kept in memory, and its messages go over the WebSocket the wallet opened, so it runs in one process from
+start to end. The wallet's certificate is checked (its root, validity, revocation, key and usage) and so is every
+signature; validating the finished file is the service's.
+
 ## Develop
 
 ```sh
@@ -82,8 +129,9 @@ npm test
 npm run build
 ```
 
-The tests here cover the messages, the checks and the credentials with a key manager made in the test. The full
-exchanges, against a real certificate authority and a real requester, run in Bifold's `e2e/didcomm-v2`.
+The tests here cover the messages, the checks and the credentials with a key manager made in the test, and whole direct
+sign-offs between this package's requester and wallet over a WebSocket. Exchanges against a real certificate authority
+and did-com-o-tron run in Bifold's `e2e/didcomm-v2`.
 
 ## Install and release
 
