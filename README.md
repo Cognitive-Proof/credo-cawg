@@ -84,3 +84,16 @@ npm run build
 
 The tests here cover the messages, the checks and the credentials with a key manager made in the test. The full
 exchanges, against a real certificate authority and a real requester, run in Bifold's `e2e/didcomm-v2`.
+
+## Install and release
+
+The package is private, on GitHub Packages. In the project that uses it, put this in `.npmrc`, with a GitHub token that
+has `read:packages` in `NODE_AUTH_TOKEN`:
+
+```ini
+@cognitive-proof:registry=https://npm.pkg.github.com
+//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```
+
+To release: `npm version <version>` and push the commit and its tag. The workflow tests it, publishes it, and installs
+what was published. A version with a `-` in it gets the `next` tag instead of `latest`.
