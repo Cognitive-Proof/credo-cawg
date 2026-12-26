@@ -1,6 +1,6 @@
 // Whole `direct` exchanges between this package's requester and its wallet: two Credo agents over a WebSocket.
 import { Agent, DidKey, DidsModule, Kms, KeyDidResolver, PeerDidResolver, type X509Certificate, X509KeyUsage } from '@credo-ts/core'
-import { DidCommModule, DidCommWsOutboundTransport } from '@credo-ts/didcomm'
+import { DidCommModule, DidCommV2EnvelopeService, type DidCommV2PlaintextMessage, DidCommWsOutboundTransport } from '@credo-ts/didcomm'
 import {
   agentDependencies,
   DidCommWsInboundTransport,
@@ -8,6 +8,7 @@ import {
   NodeKeyManagementService,
 } from '@credo-ts/node'
 import { encode } from 'cbor-x'
+import { generateKeyPairSync, sign as nodeSign, verify as nodeVerify } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 
@@ -18,6 +19,8 @@ import {
   CawgSignoffRequesterModule,
   certificateFingerprint,
   checkSignerChain,
+  jcs,
+  proofStatement,
   saveCawgCertificate,
   SignoffDeclined,
   SignoffProblem,
@@ -51,6 +54,8 @@ const modules = (server?: WebSocketServer) => ({
 })
 const config = { allowInsecureHttpUrls: true }
 
+/** The requests as they came out of their envelopes. */
+const sentRequests: DidCommV2PlaintextMessage[] = []
 let requester: Agent
 let wallet: Agent
 let server: WebSocketServer
@@ -77,6 +82,13 @@ beforeAll(async () => {
     modules: { ...modules(), signoff: new CawgSignoffModule() },
   }) as unknown as Agent
   await requester.initialize()
+  const envelopes = wallet.context.dependencyManager.resolve(DidCommV2EnvelopeService)
+  const unpack = envelopes.unpack.bind(envelopes)
+  envelopes.unpack = async (...args) => {
+    const result = await unpack(...args)
+    if (result.plaintext.type.endsWith('/request')) sentRequests.push(JSON.parse(JSON.stringify(result.plaintext)))
+    return result
+  }
   await wallet.initialize()
 
   const authority = await ed25519(wallet)
@@ -213,6 +225,34 @@ describe('a direct sign-off', () => {
     expect(signer.emails).toEqual([email])
     expect(signer.didKey).toBe(signoff.certificate.didKey)
     expect(module().active).toBe(false)
+  })
+
+  test('carries a proof of who asks, by a key of its did:web', async () => {
+    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+    const kid = 'did:web:film-registry.example#key-1'
+    const exchange = await ask({ requesterKey: { kid, sign: async (data) => nodeSign(null, data, privateKey) } })
+    const requesting = runRequester(exchange)
+    const signoff = await startWallet(exchange)
+    const sent = sentRequests.at(-1)!
+    const proof = sent.attachments!.at(-1)! as unknown as { id: string; data: { json: unknown; jws: string } }
+    expect(proof.id).toBe('requester-proof')
+    const others = { ...sent, attachments: sent.attachments!.slice(0, -1) }
+    expect(proof.data.json).toEqual(proofStatement(others, 'https://cawg.io/protocols/cawg-signoff/1.0/proof'))
+    expect(proof.data.json).toMatchObject({ message: { from: sent.from, to: sent.to }, attachments_sha256: { thumb: expect.any(String) } })
+    const [header, , signature] = proof.data.jws.split('.')
+    expect(JSON.parse(Buffer.from(header, 'base64url').toString())).toEqual({ alg: 'EdDSA', kid })
+    const input = Buffer.from(`${header}.${Buffer.from(jcs(proof.data.json)).toString('base64url')}`)
+    expect(nodeVerify(null, input, publicKey, Buffer.from(signature, 'base64url'))).toBe(true)
+    // A wallet that doesn't know the proof goes on as before
+    await expect(signoff.approve()).resolves.toMatchObject({ status: 'signed' })
+    await requesting
+  })
+
+  test('is not made with a key of another DID', async () => {
+    const sign = async () => new Uint8Array(64)
+    for (const kid of ['did:web:elsewhere.example#key-1', 'did:web:film-registry.example', 'did:web:film-registry.example.net#key-1']) {
+      await expect(ask({ requesterKey: { kid, sign } })).rejects.toThrow('not a key of the did:web')
+    }
   })
 
   test('is declined', async () => {

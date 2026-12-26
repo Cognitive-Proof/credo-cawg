@@ -6,7 +6,7 @@ import { type AgentContext, Kms, TypedArrayEncoder } from '@credo-ts/core'
 import { DidCommOutOfBandApi, type DidCommV2PlaintextMessage } from '@credo-ts/didcomm'
 
 import { certificateFingerprint } from '../../cert-enroll/certificates.js'
-import { PROBLEM_REPORT_TYPE } from '../../cert-enroll/protocol.js'
+import { attachStatement, PROBLEM_REPORT_TYPE, type ProofSigner, proofStatement } from '../../cert-enroll/protocol.js'
 import { CHECKED_ASSERTION_MEDIA_TYPE, checkAssertion } from '../checkedAssertions.js'
 import { SignoffRefusal } from '../checks.js'
 import { sha256, verifyEd25519 } from '../credentials.js'
@@ -16,6 +16,8 @@ import {
   MAX_THUMBNAIL_BYTES,
   REGISTRY_LABEL,
   registryUrls,
+  REQUESTER_PROOF_ID,
+  SIGNOFF_PROOF_TYPE,
   SIGNOFF_TYPES,
   SignoffProblem,
 } from '../protocol.js'
@@ -38,6 +40,9 @@ export interface SignoffRequesterOptions {
   /** The request, as the wallet shows it. */
   purpose: string
   requesterDid: string
+  /** An Ed25519 key that the did:web `requesterDid` lists under `assertionMethod`: `kid` is its id there. The request
+   *  is signed with it, which is how a wallet knows who asks. Without it wallets warn that this isn't proven. */
+  requesterKey?: ProofSigner
   asset: Pick<AssetInfo, 'format' | 'sha256' | 'title' | 'active_manifest'>
   /** A JPEG of at most 256 KB. */
   thumbnail?: Uint8Array
@@ -103,6 +108,10 @@ export class CawgSignoffRequester {
     if (options.thumbnail && options.thumbnail.length > MAX_THUMBNAIL_BYTES) {
       throw new Error('the thumbnail is larger than 256 KB')
     }
+    const { requesterDid, requesterKey } = options
+    if (requesterKey && !(requesterDid.startsWith('did:web:') && requesterKey.kid.startsWith(`${requesterDid}#`))) {
+      throw new Error('the requester key is not a key of the did:web that asks')
+    }
     for (const a of options.assertions) if (a.label === REGISTRY_LABEL) registryUrls(a.content)
     const deps = agentContext.dependencyManager
     const record = await deps.resolve(DidCommOutOfBandApi).createInvitation({
@@ -136,8 +145,8 @@ export class CawgSignoffRequester {
    *  decline, SignoffRefusal if the answer doesn't check out. */
   public async consent(): Promise<SignoffSigner> {
     if (this.requestId) throw new Error('the request was already sent')
-    const { asset, thumbnail, purpose, requesterDid, assertions, role, acceptedRoots } = this.options
-    this.requestId = await this.send({
+    const { asset, thumbnail, purpose, requesterDid, requesterKey, assertions, role, acceptedRoots } = this.options
+    const request: SignoffOutgoing = {
       type: SIGNOFF_TYPES.request,
       pthid: this.invitationId,
       expires_time: Math.floor(this.expiresAt.getTime() / 1000),
@@ -158,7 +167,15 @@ export class CawgSignoffRequester {
             ],
           }
         : {}),
-    })
+    }
+    this.requestId = await this.send(
+      request,
+      requesterKey &&
+        ((message) => {
+          const statement = proofStatement(message, SIGNOFF_PROOF_TYPE, [REQUESTER_PROOF_ID])
+          return attachStatement(message, requesterKey, REQUESTER_PROOF_ID, statement)
+        })
+    )
     const consent = await this.next(SIGNOFF_TYPES.consent, this.approvalLeft(), 'Nobody approved in time')
     this.signer = await this.checkConsent(consent)
     return this.signer
@@ -278,9 +295,12 @@ export class CawgSignoffRequester {
     return this.expiresAt.getTime() - Date.now()
   }
 
-  private async send(message: SignoffOutgoing) {
+  private async send(
+    message: SignoffOutgoing,
+    finish?: (message: DidCommV2PlaintextMessage) => Promise<DidCommV2PlaintextMessage>
+  ) {
     if (!this.channel.connection) throw new Error('no wallet has connected')
-    return this.module.send(this.agentContext, this.channel.connection.id, message)
+    return this.module.send(this.agentContext, this.channel.connection.id, message, finish)
   }
 
   /** The next message of `type` in this thread. A decline or a problem report ends the wait. */

@@ -165,18 +165,24 @@ export class CawgSignoffRequesterModule implements Module {
     this.channels.delete(outOfBandId)
   }
 
-  /** Sends to the wallet, on the WebSocket it opened. Returns the message's id. */
-  public async send(agentContext: AgentContext, connectionId: string, message: SignoffOutgoing): Promise<string> {
+  /** Sends to the wallet, on the WebSocket it opened. Returns the message's id. `finish` gets the message as it will be
+   *  sent, to add a proof. */
+  public async send(
+    agentContext: AgentContext,
+    connectionId: string,
+    message: SignoffOutgoing,
+    finish: (message: DidCommV2PlaintextMessage) => Promise<DidCommV2PlaintextMessage> = async (m) => m
+  ): Promise<string> {
     const deps = agentContext.dependencyManager
     const connectionRecord = await deps.resolve(DidCommConnectionService).getById(agentContext, connectionId)
     if (!connectionRecord.did || !connectionRecord.theirDid) throw new Error('The connection to the wallet has no DIDs')
-    const plaintext: DidCommV2PlaintextMessage = {
+    const plaintext = await finish({
       created_time: Math.floor(Date.now() / 1000),
       ...message,
       id: utils.uuid(),
       from: connectionRecord.did,
       to: [connectionRecord.theirDid],
-    }
+    })
     const outbound = await getOutboundDidCommMessageContext(agentContext, {
       connectionRecord,
       message: new SignoffOutboundMessage(plaintext),

@@ -17,6 +17,9 @@ export const SIGNOFF_TYPES = {
 /** The type of the statement a Sign-off `proof` attachment signs. */
 export const SIGNOFF_PROOF_TYPE = `${SIGNOFF_PIURI}/proof`
 
+/** The attachment with which a requester proves, on its `request`, that it is its `requester_did`. */
+export const REQUESTER_PROOF_ID = 'requester-proof'
+
 /** Goal codes of did-com-o-tron's invitations: sign off on an asset (direct or delegated), or grant a delegation. */
 export const SIGNOFF_GOAL_CODES = ['cawg.signoff', 'cawg.delegate'] as const
 
@@ -36,6 +39,8 @@ export const SignoffProblem = {
   unsupportedMode: 'e.p.msg.cawg-signoff.unsupported-mode',
   tooLarge: 'e.p.msg.cawg-signoff.too-large',
   timeout: 'e.p.msg.cawg-signoff.timeout',
+  /** The request's `requester-proof` does not hold. */
+  requesterUnverified: 'e.p.msg.cawg-signoff.requester-unverified',
   /** The requester could not make the signed asset. */
   signingFailed: 'e.p.me.cawg-signoff.signing-failed',
 } as const
