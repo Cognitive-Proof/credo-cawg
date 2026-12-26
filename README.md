@@ -95,6 +95,8 @@ const signoff = await CawgSignoffRequester.create(agent.context, {
   domain: 'https://films.example/sign-off', // where the invitation's URL points
   purpose: 'Sign clip.mp4 as “Tide Lines”',
   requesterDid: 'did:web:films.example',
+  // Signs the request: an Ed25519 key that the did:web document lists under `assertionMethod`
+  requesterKey: { kid: 'did:web:films.example#key-1', sign: async (data) => crypto.sign(null, data, privateKey) },
   asset: { format: 'video/mp4', sha256, title: 'clip.mp4' },
   assertions: [
     { label: 'c2pa.actions.v2', summary: 'Opened' },
@@ -115,6 +117,9 @@ try {
   await signoff.fail(error) // tells the wallet
 }
 ```
+
+With `requesterKey` the request carries a `requester-proof`, so that a wallet can check who asks; without it, Open Wallet
+warns that this isn't proven. The wallet in this package doesn't check the proof yet.
 
 An exchange is kept in memory, and its messages go over the WebSocket the wallet opened, so it runs in one process from
 start to end. The wallet's certificate is checked (its root, validity, revocation, key and usage) and so is every

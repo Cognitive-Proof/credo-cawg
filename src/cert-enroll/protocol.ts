@@ -52,17 +52,21 @@ const sha256 = (bytes: Uint8Array) => Hasher.hash(bytes, 'sha-256')
 
 /** Signs bytes with the key being proved: EdDSA (Ed25519). */
 export interface ProofSigner {
-  /** The key's verification method, `did:key:z6Mk…#z6Mk…`. */
+  /** The key's verification method, `did:key:z6Mk…#z6Mk…` (or of a requester's did:web). */
   kid: string
   sign: (data: Uint8Array) => Promise<Uint8Array>
 }
 
 /** What a proof signs: the message's addressing and the SHA-256 of JCS of its body and of every other attachment's
- *  data. Proof attachments are left out, so `proof` and `prior-proof` sign the same statement. */
-export function proofStatement(msg: DidCommV2PlaintextMessage, statementType: string = PROOF_STATEMENT_TYPE) {
+ *  data. Proof attachments (`proofIds`) are left out, so `proof` and `prior-proof` sign the same statement. */
+export function proofStatement(
+  msg: DidCommV2PlaintextMessage,
+  statementType: string = PROOF_STATEMENT_TYPE,
+  proofIds: readonly string[] = [PROOF_ID, PRIOR_PROOF_ID]
+) {
   const attachments: Record<string, string> = {}
   ;(msg.attachments ?? []).forEach((a, n) => {
-    if (a.id === PROOF_ID || a.id === PRIOR_PROOF_ID) return
+    if (a.id !== undefined && proofIds.includes(a.id)) return
     attachments[a.id ?? `#${n}`] = b64url(sha256(utf8(jcs(a.data))))
   })
   return {
@@ -82,8 +86,17 @@ export async function attachProof(
   id: typeof PROOF_ID | typeof PRIOR_PROOF_ID = PROOF_ID,
   statementType: string = PROOF_STATEMENT_TYPE
 ): Promise<DidCommV2PlaintextMessage> {
+  return attachStatement(msg, signer, id, proofStatement(msg, statementType))
+}
+
+/** Adds `statement` about `msg`, signed by `signer`, as the attachment `id`. */
+export async function attachStatement(
+  msg: DidCommV2PlaintextMessage,
+  signer: ProofSigner,
+  id: string,
+  statement: ReturnType<typeof proofStatement>
+): Promise<DidCommV2PlaintextMessage> {
   if (!msg.from || !msg.to) throw new Error('set from and to before adding a proof')
-  const statement = proofStatement(msg, statementType)
   const header = b64url(utf8(jcs({ alg: 'EdDSA', kid: signer.kid })))
   const signature = await signer.sign(utf8(`${header}.${b64url(utf8(jcs(statement)))}`))
   return {
