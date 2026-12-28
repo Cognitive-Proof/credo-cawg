@@ -4,6 +4,7 @@ import {
   checkRequest,
   chooseCertificate,
   consentUses,
+  credentialStatusOf,
   isSignoffInvitationUrl,
   issueDelegation,
   privateTermsDigest,
@@ -13,6 +14,7 @@ import {
   type SignoffRequest,
   verifyProofs,
 } from '../../src/signoff/index.js'
+import { ed25519Jwk, type Trust } from '../../src/common/index.js'
 import type { CawgCertificate } from '../../src/cert-enroll/index.js'
 import { fakeAgentContext } from '../helpers.js'
 
@@ -30,6 +32,42 @@ const NOW = Date.parse('2026-12-10T12:00:00Z')
 const iso = (offsetDays: number) => new Date(NOW + offsetDays * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z')
 const SHOOT = 'urn:example:production:summer-shoot'
 
+const CHALLENGE = Buffer.alloc(32, 1).toString('base64url')
+const HASH = Buffer.alloc(32, 2).toString('base64url')
+const thumbnail = { mediaType: 'image/jpeg', base64: Buffer.from([0xff, 0xd8, 0xff]).toString('base64') }
+const STATUS_ISSUER = 'did:web:did-tron.example:status'
+const statusEntry = (index: string) => ({
+  statusListCredential: 'https://did-tron.example/status/delegations-1',
+  statusListIndex: index,
+  statusListIssuer: STATUS_ISSUER,
+})
+const CONTEXTS = [
+  'https://www.w3.org/ns/credentials/v2',
+  'https://cawg.io/delegation/v1',
+  'https://cawg.io/delegation/status/v3',
+]
+
+/** A did:web document with one key. */
+const didDocument = (id: string, key: { didKey: string }) => ({
+  id,
+  assertionMethod: [
+    { id: `${id}#key-1`, type: 'JsonWebKey2020', controller: id, publicKeyJwk: ed25519Jwk(key.didKey) },
+  ],
+})
+const statusKey = newKey('status')
+const documents: Record<string, Json> = {
+  'did:web:did-tron.example': didDocument('did:web:did-tron.example', requester),
+  [STATUS_ISSUER]: didDocument(STATUS_ISSUER, statusKey),
+}
+const trust: Trust = {
+  resolveDid: async (did) => {
+    if (!documents[did]) throw new Error(`no ${did}`)
+    return documents[did]
+  },
+  certificateStatus: async () => 'active',
+  credentialStatus: async () => 'active',
+}
+
 const base: SignoffRequest = {
   id: 'req-1',
   parentThreadId: 'inv-1',
@@ -37,14 +75,15 @@ const base: SignoffRequest = {
   mode: 'direct',
   purpose: 'Confirm you are the photographer of this image',
   requesterDid: 'did:web:did-tron.example',
-  challenge: 'challenge-1',
-  asset: { format: 'image/jpeg', sha256: 'abc', thumbnail: '#thumb' },
+  challenge: CHALLENGE,
+  asset: { format: 'image/jpeg', sha256: HASH, thumbnail: '#thumb' },
+  thumbnail,
   assertions: [{ label: 'c2pa.actions.v2', summary: 'Opened and signed off' }],
   role: ['cawg.creator'],
   x509: { accepted_roots: [ROOT], alg: ['Ed25519'] },
 }
 
-const salt = Buffer.from('0123456789abcdef').toString('base64')
+const salt = Buffer.alloc(32, 7).toString('base64')
 const agreement = { fee: 100 }
 
 async function consentCredential(subject: string, extra: Json = {}, terms: Json = { permittedUses: ['editorial'] }) {
@@ -56,7 +95,7 @@ async function consentCredential(subject: string, extra: Json = {}, terms: Json 
       credentialSubject: {
         id: subject,
         consent: terms,
-        privateTermsDigest: { digest: privateTermsDigest(salt, agreement) },
+        privateTermsDigest: { alg: 'sha256', digest: privateTermsDigest(salt, agreement) },
       },
       ...extra,
     },
@@ -74,8 +113,8 @@ async function withConsent(request: SignoffRequest, consent: Json): Promise<Sign
   }
 }
 
-const check = (request: SignoffRequest, identity = self) =>
-  checkRequest(agentContext, request, identity, { invitationId: 'inv-1', now: NOW })
+const check = (request: SignoffRequest, overrides: Partial<Trust> = {}) =>
+  checkRequest(agentContext, request, self, { invitationId: 'inv-1', now: NOW, trust: { ...trust, ...overrides } })
 
 async function expectRefusal(promise: Promise<unknown>, code: string, message?: string | RegExp) {
   const error = await promise.then(
@@ -93,7 +132,7 @@ describe('a request that announces cawg.registry', () => {
       agentContext,
       { ...base, assertions: [...base.assertions, { label: 'cawg.registry', summary: 'A film', content }] },
       self,
-      { invitationId: 'inv-1', now: NOW }
+      { invitationId: 'inv-1', now: NOW, trust }
     )
 
   test('passes with its content', async () => {
@@ -140,8 +179,18 @@ describe('every request', () => {
     )
   })
 
-  test('a request without a challenge is refused', async () => {
-    await expectRefusal(check({ ...base, challenge: '' }), SignoffProblem.invalidChallenge)
+  test('a request without a 32-byte challenge is refused', async () => {
+    for (const challenge of ['', 'challenge-1', `${CHALLENGE}A`]) {
+      await expectRefusal(check({ ...base, challenge }), SignoffProblem.invalidChallenge)
+    }
+  })
+
+  test('an asset without a hash or thumbnail, or with anything else, is refused', async () => {
+    for (const change of [{ sha256: 'abc' }, { thumbnail: undefined }, { title: 'clip.mp4' }]) {
+      const asset = { ...base.asset, ...change } as SignoffRequest['asset']
+      await expectRefusal(check({ ...base, asset }), SignoffProblem.payloadMismatch)
+    }
+    await expectRefusal(check({ ...base, thumbnail: undefined }), SignoffProblem.payloadMismatch, /thumbnail/)
   })
 
   test('a thumbnail over 256 KB is refused', async () => {
@@ -199,13 +248,14 @@ describe('delegate mode', () => {
     ...base,
     mode: 'delegate',
     asset: undefined,
+    thumbnail: undefined,
     assertions: [],
     delegationRequest: {
       agent: agent.didKey,
       scope: { domain: 'asset', production: SHOOT, uses: ['editorial', 'social'] },
       valid_from: iso(0),
       valid_until: iso(30),
-      status: { statusListCredential: 'https://did-tron.example/status/delegations-1', statusListIndex: '4821' },
+      status: statusEntry('4821'),
     },
   }
   const withDelegation = (change: Json) =>
@@ -241,7 +291,7 @@ describe('delegate mode', () => {
   test('a delegate request carrying an asset or consent is refused', async () => {
     await expectRefusal(check({ ...delegate, asset: base.asset }), SignoffProblem.delegationInvalid, /asset or consent/)
     await expectRefusal(
-      check({ ...delegate, consentRef: '#consent' }),
+      check({ ...delegate, consentRef: '#consent', consent: {} }),
       SignoffProblem.delegationInvalid,
       /asset or consent/
     )
@@ -254,10 +304,24 @@ describe('delegate mode', () => {
       /agent/
     )
     await expectRefusal(
-      check(withDelegation({ status: { statusListCredential: 'ftp://x', statusListIndex: '1' } })),
+      check(withDelegation({ status: { ...statusEntry('1'), statusListCredential: 'ftp://x' } })),
       SignoffProblem.delegationInvalid,
       /status/
     )
+  })
+
+  test('the status list must have an authority of its own, on the requester’s host', async () => {
+    const { statusListIssuer, ...without } = statusEntry('1')
+    await expectRefusal(check(withDelegation({ status: without })), SignoffProblem.delegationInvalid, /statusListIssuer/)
+    const elsewhere = { ...statusEntry('1'), statusListIssuer: statusListIssuer.replace('did-tron', 'elsewhere') }
+    await expectRefusal(check(withDelegation({ status: elsewhere })), SignoffProblem.statusUnavailable)
+    // The requester's own key must not be able to sign the list
+    const shared: Record<string, Json> = { ...documents, [STATUS_ISSUER]: didDocument(STATUS_ISSUER, requester) }
+    await expectRefusal(check(delegate, { resolveDid: async (did) => shared[did] }), SignoffProblem.statusUnavailable)
+    const down = async () => {
+      throw new Error('offline')
+    }
+    await expectRefusal(check(delegate, { resolveDid: down }), SignoffProblem.statusUnavailable)
   })
 
   test('the delegation credential is exactly the request, with the id, issuer, principal and evidence filled in', async () => {
@@ -265,7 +329,7 @@ describe('delegate mode', () => {
     const { proof, id, ...rest } = credential
     expect(id).toMatch(/^urn:uuid:[0-9a-f-]{36}$/)
     expect(rest).toEqual({
-      '@context': ['https://www.w3.org/ns/credentials/v2', 'https://cawg.io/delegation/v1'],
+      '@context': CONTEXTS,
       type: ['VerifiableCredential', 'CawgDelegationCredential'],
       issuer: wallet.didKey,
       validFrom: iso(0),
@@ -281,41 +345,44 @@ describe('delegate mode', () => {
         type: 'BitstringStatusListEntry',
         statusPurpose: 'revocation',
         statusListCredential: 'https://did-tron.example/status/delegations-1',
+        statusListIssuer: STATUS_ISSUER,
         statusListIndex: '4821',
       },
-      evidence: [{ type: 'CawgSignoffRequest', request: 'req-1', challenge: 'challenge-1' }],
+      evidence: [{ type: 'CawgSignoffRequest', request: 'req-1', challenge: CHALLENGE }],
     })
     expect(proof).toHaveLength(1)
     expect(await verifyProofs(agentContext, credential)).toEqual([{ signer: wallet.didKey, valid: true }])
   })
 
-  test('the countersigned delegation in the ack: the wallet’s proof first, at most two, all valid', async () => {
+  test('the delegation in the ack is the one the wallet signed, with one proof by the agent added', async () => {
     const mine = await issueDelegation(delegate, wallet, 'alice@example.com')
     const countersigned = await addProof(mine, agent)
-    await expect(checkGrantedDelegation(agentContext, mine, wallet.didKey)).resolves.toBeUndefined()
-    await expect(checkGrantedDelegation(agentContext, countersigned, wallet.didKey)).resolves.toBeUndefined()
+    const granted = (credential: Json) => checkGrantedDelegation(agentContext, credential, mine)
+    await expect(granted(countersigned)).resolves.toBeUndefined()
 
-    const agentFirst = await addProof({ ...mine, proof: undefined }, agent)
-    await expect(checkGrantedDelegation(agentContext, agentFirst, wallet.didKey)).rejects.toThrow('first')
-    await expect(
-      checkGrantedDelegation(agentContext, await addProof(countersigned, stranger), wallet.didKey)
-    ).rejects.toThrow('at most two')
-    const changed = { ...countersigned, validUntil: iso(31) }
-    await expect(checkGrantedDelegation(agentContext, changed, wallet.didKey)).rejects.toThrow('does not verify')
+    await expect(granted(mine)).rejects.toThrow('one proof by the agent')
+    await expect(granted(await addProof(mine, stranger))).rejects.toThrow('not countersigned by its agent')
+    await expect(granted(await addProof(countersigned, stranger))).rejects.toThrow('one proof by the agent')
+    const another = await issueDelegation(delegate, wallet, 'alice@example.com')
+    await expect(granted(await addProof(another, agent))).rejects.toThrow('not the one this wallet signed')
+    await expect(granted({ ...countersigned, validUntil: iso(31) })).rejects.toThrow('not the one this wallet signed')
   })
 })
 
 describe('delegated mode (the wallet is the agent)', () => {
   const scope = { domain: 'asset', production: SHOOT, uses: ['editorial', 'social'] }
-  const delegationFor = (subject: Json = {}, extra: Json = {}, issuer = principal) =>
+  const delegationFor = async (subject: Json = {}, extra: Json = {}, issuer = principal) =>
+    addProof(await issuedBy(subject, extra, issuer), wallet)
+  const issuedBy = (subject: Json = {}, extra: Json = {}, issuer = principal) =>
     addProof(
       {
-        '@context': ['https://www.w3.org/ns/credentials/v2', 'https://cawg.io/delegation/v1'],
+        '@context': CONTEXTS,
         type: ['VerifiableCredential', 'CawgDelegationCredential'],
-        id: 'urn:uuid:grant-1',
+        id: 'urn:uuid:399cfd1a-2862-574f-9d64-53026fffb85b',
         issuer: principal.didKey,
         validFrom: iso(-1),
         validUntil: iso(20),
+        credentialStatus: credentialStatusOf(statusEntry('1')),
         credentialSubject: {
           id: wallet.didKey,
           principal: 'mailto:p@example.com',
@@ -339,7 +406,7 @@ describe('delegated mode (the wallet is the agent)', () => {
         scope: { domain: 'asset', production: SHOOT, uses: ['editorial'] },
         valid_from: iso(-1),
         valid_until: iso(20),
-        status: { statusListCredential: 'https://did-tron.example/status/delegations-1', statusListIndex: '1' },
+        status: statusEntry('1'),
       },
       delegation: vc ?? (await delegationFor()),
       ...change,
@@ -350,8 +417,22 @@ describe('delegated mode (the wallet is the agent)', () => {
     await expect(check(await delegated())).resolves.toBeUndefined()
   })
 
-  test('the agent’s own countersignature is accepted', async () => {
-    await expect(check(await delegated({}, await addProof(await delegationFor(), wallet)))).resolves.toBeUndefined()
+  test('one that this agent has not accepted is refused', async () => {
+    await expectRefusal(check(await delegated({}, await issuedBy())), SignoffProblem.delegationInvalid, /then by this agent/)
+  })
+
+  test('a revoked one, or one whose status nobody can tell, is refused', async () => {
+    const request = await delegated()
+    await expectRefusal(check(request, { credentialStatus: async () => 'revoked' }), SignoffProblem.delegationRevoked)
+    await expectRefusal(check(request, { credentialStatus: async () => 'unknown' }), SignoffProblem.statusUnavailable)
+  })
+
+  test('one with another window or status entry than the request says is refused', async () => {
+    const request = await delegated()
+    for (const change of [{ valid_until: iso(19) }, { status: statusEntry('2') }]) {
+      const delegationRequest = { ...request.delegationRequest!, ...change }
+      await expectRefusal(check({ ...request, delegationRequest }), SignoffProblem.delegationInvalid)
+    }
   })
 
   test('a delegation to another key is refused', async () => {
@@ -379,7 +460,7 @@ describe('delegated mode (the wallet is the agent)', () => {
     )
   })
 
-  test('proofs other than the issuer’s (and at most this agent’s) are refused', async () => {
+  test('proofs other than the issuer’s and this agent’s are refused', async () => {
     await expectRefusal(
       check(await delegated({}, await delegationFor({}, {}, stranger))),
       SignoffProblem.delegationInvalid,
@@ -393,16 +474,14 @@ describe('delegated mode (the wallet is the agent)', () => {
   })
 
   test('a delegation outside its window is refused', async () => {
-    await expectRefusal(
-      check(await delegated({}, await delegationFor({}, { validFrom: iso(1), validUntil: iso(10) }))),
-      SignoffProblem.delegationInvalid,
-      /not valid now/
-    )
-    await expectRefusal(
-      check(await delegated({}, await delegationFor({}, { validFrom: iso(-20), validUntil: iso(-1) }))),
-      SignoffProblem.delegationInvalid,
-      /not valid now/
-    )
+    for (const [from, until] of [
+      [1, 10],
+      [-20, -1],
+    ]) {
+      const request = await delegated({}, await delegationFor({}, { validFrom: iso(from), validUntil: iso(until) }))
+      const delegationRequest = { ...request.delegationRequest!, valid_from: iso(from), valid_until: iso(until) }
+      await expectRefusal(check({ ...request, delegationRequest }), SignoffProblem.delegationInvalid, /not valid now/)
+    }
   })
 
   test('a use, production or domain outside the scope is refused with out-of-scope', async () => {

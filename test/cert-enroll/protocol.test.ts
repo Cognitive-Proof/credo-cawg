@@ -1,16 +1,14 @@
 import { generateKeyPairSync, sign, verify } from 'node:crypto'
 
 import {
-  attachProof,
   certificateFingerprint,
   isCertEnrollInvitationUrl,
-  jcs,
   keyFingerprint,
   pemCertificates,
-  PRIOR_PROOF_ID,
   PROOF_ID,
   PROOF_STATEMENT_TYPE,
 } from '../../src/cert-enroll/index.js'
+import { attachProof as attach, jcs } from '../../src/common/index.js'
 
 const b64url = (data: string | Uint8Array) => Buffer.from(data).toString('base64url')
 
@@ -31,6 +29,8 @@ describe('jcs', () => {
 })
 
 describe('attachProof', () => {
+  const attachProof = (msg: Parameters<typeof attach>[0], by: Parameters<typeof attach>[1], id = PROOF_ID) =>
+    attach(msg, by, { type: PROOF_STATEMENT_TYPE, id, proofIds: [PROOF_ID, 'prior-proof'] })
   const { privateKey, publicKey } = generateKeyPairSync('ed25519')
   const signer = {
     kid: 'did:key:z6MkTest#z6MkTest',
@@ -42,6 +42,8 @@ describe('attachProof', () => {
     thid: 'req-1',
     from: 'did:peer:wallet',
     to: ['did:peer:ca'],
+    created_time: 1800000000,
+    expires_time: 1800000300,
     body: { nonce: 'n-1', code: '123456' },
   }
 
@@ -52,7 +54,16 @@ describe('attachProof', () => {
     const statement = proof?.data.json as Record<string, unknown>
     expect(statement).toEqual({
       type: PROOF_STATEMENT_TYPE,
-      message: { id: 'resp-1', type: message.type, thid: 'req-1', from: 'did:peer:wallet', to: ['did:peer:ca'] },
+      revision: 3,
+      message: {
+        id: 'resp-1',
+        type: message.type,
+        thid: 'req-1',
+        from: 'did:peer:wallet',
+        to: ['did:peer:ca'],
+        created_time: 1800000000,
+        expires_time: 1800000300,
+      },
       body_sha256: Buffer.from(require('node:crypto').createHash('sha256').update(jcs(message.body)).digest()).toString(
         'base64url'
       ),
@@ -67,8 +78,8 @@ describe('attachProof', () => {
   })
 
   test('a prior-proof signs the same statement as the proof', async () => {
-    const proved = await attachProof(await attachProof(message, signer), signer, PRIOR_PROOF_ID)
-    const [proof, prior] = [PROOF_ID, PRIOR_PROOF_ID].map((id) => proved.attachments?.find((a) => a.id === id))
+    const proved = await attachProof(await attachProof(message, signer), signer, 'prior-proof')
+    const [proof, prior] = [PROOF_ID, 'prior-proof'].map((id) => proved.attachments?.find((a) => a.id === id))
     expect(prior?.data.json).toEqual(proof?.data.json)
   })
 
@@ -81,14 +92,17 @@ describe('attachProof', () => {
     expect(Object.keys(statement.attachments_sha256)).toEqual(['csr'])
   })
 
-  test('needs the addressing first', async () => {
-    await expect(attachProof({ ...message, from: undefined }, signer)).rejects.toThrow('set from and to')
+  test('needs the addressing and the times first', async () => {
+    await expect(attachProof({ ...message, from: undefined }, signer)).rejects.toThrow('set from, to')
+    await expect(attachProof({ ...message, expires_time: undefined }, signer)).rejects.toThrow('set from, to')
   })
 })
 
 describe('keyFingerprint', () => {
-  test('is the 8 characters after did:key:z6Mk', () => {
-    expect(keyFingerprint('did:key:z6MkvDqGT54cXesYGvABpF1UapVNwjCqRcafi4Px6Thv5T3Z')).toBe('vDqGT54c')
+  test('is 16 bytes of the SHA-256 of the public key, as the CA’s email shows it', () => {
+    expect(keyFingerprint('did:key:z6MksY5V2Kgrw8mNABeNi6ELcLDUAQv2Ya1ANZCD7zNWPQWc')).toBe(
+      '30ED 67B6 7DF0 ECD6 061A 4B3E 6D18 339B'
+    )
   })
 })
 

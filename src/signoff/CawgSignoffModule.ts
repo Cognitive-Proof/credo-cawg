@@ -4,7 +4,6 @@
 // requester can answer later on the same socket. The exchange itself is in CawgSignoff.ts.
 import { type AgentContext, type DependencyManager, EventEmitter, type Module, utils } from '@credo-ts/core'
 import {
-  type DidCommAttachment,
   DidCommConnectionService,
   type DidCommConnectionRecord,
   DidCommEventTypes,
@@ -21,102 +20,56 @@ import {
 } from '@credo-ts/didcomm'
 
 import { PROBLEM_REPORT_TYPE } from '../cert-enroll/protocol.js'
-import { findGrants, type SignoffGrant, updateGrant } from './grants.js'
+import { verifyDidWebProof } from '../common/didWeb.js'
+import { DAY_SECONDS, type MessageShape, PlaintextStore, type ReceivedMessage } from '../common/messages.js'
+import { makeTrust, type StatusEntry, type Trust, type TrustOverrides } from '../common/trust.js'
+import { checkGrantedDelegation } from './checks.js'
+import { findGrant, findGrants, type SignoffGrant, updateGrant } from './grants.js'
 import { SignoffOutboundMessage } from './outbound.js'
-import {
-  type AnnouncedAssertion,
-  type AssetInfo,
-  type DelegationRequest,
-  SIGNOFF_PIURI,
-  SIGNOFF_TYPES,
-} from './protocol.js'
+import { type Json, SIGNOFF_PIURI, SIGNOFF_PROOF_TYPE, SIGNOFF_TYPES, SignoffProblem } from './protocol.js'
 
-/** A Sign-off message from the other side. */
+/** A Sign-off message from the other side. Credo needs a class for each message it takes; what they say is read from
+ *  the plaintext (see ReceivedMessage). */
 export abstract class SignoffInboundMessage extends DidCommMessage {
   public constructor() {
     super()
     Object.assign(this, { supportedDidCommVersions: ['v2'] })
   }
-
-  public attachment(id: string): DidCommAttachment | undefined {
-    return this.appendedAttachments?.find((a) => a.id === id)
-  }
-
-  public json<T = unknown>(id: string): T | undefined {
-    return this.attachment(id)?.data.json as T | undefined
-  }
-}
-
-// Credo keeps a v2 body's fields on the inbound message instance, so these classes only type them (interfaces, as
-// Babel can't strip `declare` fields).
-
-export interface SignoffRequestMessage {
-  mode: string
-  purpose: string
-  requester_did: string
-  challenge: string
-  asset?: AssetInfo
-  assertions?: AnnouncedAssertion[]
-  role?: string[]
-  x509?: { accepted_roots?: string[]; alg?: string[] }
-  consent?: string
-  delegation?: DelegationRequest
 }
 export class SignoffRequestMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.request)
   public readonly type = SignoffRequestMessage.type.messageTypeUri
 }
-
-export interface SignoffSignRequestMessage {
-  alg: string
-  to_be_signed: string
-}
 export class SignoffSignRequestMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.signRequest)
   public readonly type = SignoffSignRequestMessage.type.messageTypeUri
-}
-
-export interface SignoffAckMessage {
-  status: string
-  grant_id?: string
-  manifest_label?: string
-  asset_sha256?: string
-  /** `signed`: the label of the identity assertion in the `identity` attachment. */
-  identity_label?: string
 }
 export class SignoffAckMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.ack)
   public readonly type = SignoffAckMessage.type.messageTypeUri
 }
-
 /** An asset was signed under a grant this wallet issued. */
-export interface SignoffNoticeMessage {
-  grant_id: string
-  asset_sha256: string
-  manifest_label: string
-  signed_at: string
-  agent: string
-}
 export class SignoffNoticeMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.notice)
   public readonly type = SignoffNoticeMessage.type.messageTypeUri
 }
-
 /** The requester revoked a grant this wallet issued. */
-export interface SignoffRevokeMessage {
-  grant_id: string
-  reason?: string
-}
 export class SignoffRevokeMessage extends SignoffInboundMessage {
   public static readonly type = parseMessageType(SIGNOFF_TYPES.revoke)
   public readonly type = SignoffRevokeMessage.type.messageTypeUri
 }
 
+const NOTICE_SHAPE: MessageShape = { body: ['grant_id', 'asset_sha256', 'manifest_label', 'signed_at', 'agent'] }
+const REVOKE_SHAPE: MessageShape = {
+  body: ['grant_id', 'request_id'],
+  optionalBody: ['reason'],
+  attachments: ['proof'],
+}
+const GRANTED_SHAPE: MessageShape = { body: ['status', 'grant_id'], attachments: ['delegation'] }
+
 /** What the requester sent in an exchange, on a connection. */
 export type SignoffReceived =
-  | { kind: 'request'; message: SignoffRequestMessage }
-  | { kind: 'sign-request'; message: SignoffSignRequestMessage }
-  | { kind: 'ack'; message: SignoffAckMessage }
+  | { kind: 'request' | 'sign-request' | 'ack'; message: ReceivedMessage }
   | { kind: 'problem'; code: string; comment: string; threadId?: string }
 
 export class SignoffTimeoutError extends Error {
@@ -152,11 +105,12 @@ class Inbox {
   }
 }
 
-/** Emitted (on the agent's event emitter) when a stored grant changes: a notice, or a revocation. */
+/** Emitted (on the agent's event emitter) when a stored grant changes: its agent accepted it after the exchange here had
+ *  ended (`granted`) or won't (`failed`), it was used (`notice`), or the requester revoked it. */
 export const SIGNOFF_GRANT_CHANGED_EVENT = 'CawgSignoffGrantChanged'
 export interface SignoffGrantChangedEvent {
   type: typeof SIGNOFF_GRANT_CHANGED_EVENT
-  payload: { grant: SignoffGrant; change: 'notice' | 'revoked' }
+  payload: { grant: SignoffGrant; change: 'granted' | 'failed' | 'notice' | 'revoked' }
   metadata: { contextCorrelationId: string }
 }
 
@@ -165,15 +119,26 @@ export interface SignoffGrantChangedEvent {
 const WEBSOCKET_ONLY = { transportPriority: { schemes: ['wss', 'ws'], restrictive: true } }
 
 const TRUST_PING = 'https://didcomm.org/trust-ping/2.0/ping'
+const PING_SECONDS = 300
 
 /** How long after the agent starts the wallet reopens its grants' connections. */
 const RECONNECT_DELAY_MS = 3_000
+
+const isOpen = (grant: SignoffGrant) => Date.parse(grant.pendingUntil ?? '') > Date.now()
 
 export class CawgSignoffModule implements Module {
   private readonly inboxes = new Map<string, Inbox>()
   // An app may restart an agent by calling initialize() on it again, as Bifold does:
   // handlers and listeners are added only once
   private readonly initialized = new WeakSet<object>()
+
+  /** `trustedRoots`: base64url(SHA-256(DER)) of CAWG roots trusted for the certificates of others, besides those of the
+   *  wallet's own. `trust` replaces how DIDs are resolved and status is checked, for example in tests. */
+  public constructor(public readonly options: { trustedRoots?: string[]; trust?: TrustOverrides } = {}) {}
+
+  public trust(agentContext: AgentContext): Trust {
+    return makeTrust(agentContext, this.options.trust)
+  }
 
   public register(dependencyManager: DependencyManager) {
     dependencyManager.registerInstance(CawgSignoffModule, this)
@@ -190,38 +155,31 @@ export class CawgSignoffModule implements Module {
 
     if (this.initialized.has(agentContext.dependencyManager)) return
     this.initialized.add(agentContext.dependencyManager)
-    const queue =
-      (kind: 'request' | 'sign-request' | 'ack') =>
-      async (ctx: { message: DidCommMessage; connection?: DidCommConnectionRecord }) => {
-        if (ctx.connection) this.inbox(ctx.connection.id).push({ kind, message: ctx.message } as SignoffReceived)
+    const plaintexts = PlaintextStore.for(agentContext)
+    type Take = (context: AgentContext, message: ReceivedMessage, connection: DidCommConnectionRecord) => unknown
+    const handler = (supported: DidCommMessageHandler['supportedMessages'][number], take: Take): DidCommMessageHandler => ({
+      supportedMessages: [supported],
+      handle: async (ctx) => {
+        const message = plaintexts.get(ctx.message.id, ctx.connection)
+        if (ctx.connection && message) await take(ctx.agentContext, message, ctx.connection)
         return undefined
-      }
+      },
+    })
+    const queue =
+      (kind: 'request' | 'sign-request'): Take =>
+      (_, message, connection) =>
+        this.inboxes.get(connection.id)?.push({ kind, message })
     const handlers: DidCommMessageHandler[] = [
-      { supportedMessages: [SignoffRequestMessage], handle: queue('request') },
-      { supportedMessages: [SignoffSignRequestMessage], handle: queue('sign-request') },
-      {
-        supportedMessages: [SignoffAckMessage],
-        handle: async (ctx) => {
-          if (!ctx.connection) return undefined
-          // An ack outside an exchange answers a `revoke` (see revokeGrant); exchanges read it from the inbox too
-          this.inbox(ctx.connection.id).push({ kind: 'ack', message: ctx.message as SignoffAckMessage })
-          return undefined
-        },
-      },
-      {
-        supportedMessages: [SignoffNoticeMessage],
-        handle: async (ctx) => {
-          await this.recordNotice(ctx.agentContext, ctx.message as SignoffNoticeMessage)
-          return undefined
-        },
-      },
-      {
-        supportedMessages: [SignoffRevokeMessage],
-        handle: async (ctx) => {
-          await this.recordRevoked(ctx.agentContext, ctx.message as SignoffRevokeMessage)
-          return undefined
-        },
-      },
+      handler(SignoffRequestMessage, queue('request')),
+      handler(SignoffSignRequestMessage, queue('sign-request')),
+      handler(SignoffAckMessage, async (context, message, connection) => {
+        const inbox = this.inboxes.get(connection.id)
+        if (inbox) inbox.push({ kind: 'ack', message })
+        // The exchange here has ended: a remote agent took its time to accept a grant
+        else await this.lateAck(context, message, connection)
+      }),
+      handler(SignoffNoticeMessage, (context, message, connection) => this.recordNotice(context, message, connection)),
+      handler(SignoffRevokeMessage, (context, message, connection) => this.recordRevoked(context, message, connection)),
     ]
     agentContext.dependencyManager.resolve(DidCommMessageHandlerRegistry).registerMessageHandlers(handlers)
     agentContext.dependencyManager
@@ -238,27 +196,30 @@ export class CawgSignoffModule implements Module {
           description?: { code?: string; en?: string }
         }
         if (m.type !== PROBLEM_REPORT_TYPE || !payload.connection) return
-        this.inbox(payload.connection.id).push({
-          kind: 'problem',
+        const problem = {
+          kind: 'problem' as const,
           code: m.code ?? m.description?.code ?? 'unknown',
           comment: m.comment ?? m.description?.en ?? '',
           threadId: m.thread?.parentThreadId ?? m.threadId,
-        })
+        }
+        const inbox = this.inboxes.get(payload.connection.id)
+        if (inbox) return inbox.push(problem)
+        this.lateProblem(agentContext, problem.threadId, payload.connection).catch((error: unknown) =>
+          agentContext.config.logger.warn('CAWG Sign-off: could not record that a grant failed', { error })
+        )
       })
   }
 
-  private inbox(connectionId: string) {
-    let inbox = this.inboxes.get(connectionId)
-    if (!inbox) {
-      inbox = new Inbox()
-      this.inboxes.set(connectionId, inbox)
-    }
-    return inbox
+  /** Starts queueing what the requester sends on `connectionId`, until `close`. */
+  public open(connectionId: string) {
+    if (!this.inboxes.has(connectionId)) this.inboxes.set(connectionId, new Inbox())
   }
 
   /** The requester's next message on `connectionId`, within `ms`. */
   public next(connectionId: string, ms: number): Promise<SignoffReceived> {
-    return this.inbox(connectionId).next(ms)
+    const inbox = this.inboxes.get(connectionId)
+    if (!inbox) throw new Error('No exchange is open on this connection')
+    return inbox.next(ms)
   }
 
   /** Forgets a finished exchange's queue. */
@@ -271,7 +232,7 @@ export class CawgSignoffModule implements Module {
   public async send(
     agentContext: AgentContext,
     connection: DidCommConnectionRecord,
-    msg: Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string; id?: string },
+    msg: Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string; id?: string; expires_time: number },
     finish?: (addressed: DidCommV2PlaintextMessage) => Promise<DidCommV2PlaintextMessage>
   ): Promise<DidCommV2PlaintextMessage> {
     if (!connection.did || !connection.theirDid) throw new Error('The connection to the requester has no DIDs')
@@ -295,56 +256,135 @@ export class CawgSignoffModule implements Module {
   /** Opens the WebSocket to the requester with a trust ping that asks for return routing; the requester then sends
    *  on it (the `request`, or queued notices). */
   public async openSocket(agentContext: AgentContext, connection: DidCommConnectionRecord) {
-    await this.send(agentContext, connection, { type: TRUST_PING, body: { response_requested: true } })
+    const expires_time = Math.floor(Date.now() / 1000) + PING_SECONDS
+    await this.send(agentContext, connection, { type: TRUST_PING, expires_time, body: { response_requested: true } })
   }
 
-  /** Reopens the connection of every active grant, so the requester can deliver what it queued. */
+  /** Reopens the connection of every active or pending grant, so the requester can deliver what it queued. */
   public async reconnectGrants(agentContext: AgentContext) {
     const connections = agentContext.dependencyManager.resolve(DidCommConnectionService)
-    const active = (await findGrants(agentContext)).filter((g) => g.status === 'active')
+    const active = (await findGrants(agentContext)).filter((g) => g.status === 'active' || (g.status === 'pending' && isOpen(g)))
     for (const connectionId of new Set(active.map((g) => g.connectionId))) {
       const connection = await connections.findById(agentContext, connectionId)
       if (connection) await this.openSocket(agentContext, connection).catch(() => undefined)
     }
   }
 
-  private emit(agentContext: AgentContext, grant: SignoffGrant, change: 'notice' | 'revoked') {
+  private emit(agentContext: AgentContext, grant: SignoffGrant, change: SignoffGrantChangedEvent['payload']['change']) {
     agentContext.dependencyManager.resolve(EventEmitter).emit<SignoffGrantChangedEvent>(agentContext, {
       type: SIGNOFF_GRANT_CHANGED_EVENT,
       payload: { grant, change },
     })
   }
 
-  private async recordNotice(agentContext: AgentContext, notice: SignoffNoticeMessage) {
-    const grant = await updateGrant(agentContext, notice.grant_id, (g) => ({
+  /** Checks a `granted` ack against the pending grant it answers, and makes the grant active. Throws with the reason if
+   *  it doesn't hold. */
+  public async activateGrant(agentContext: AgentContext, ack: ReceivedMessage, grant: SignoffGrant): Promise<SignoffGrant> {
+    ack.checkTimes({ deadline: Date.parse(grant.pendingUntil ?? '') / 1000 })
+    ack.checkShape(GRANTED_SHAPE)
+    if (ack.body.status !== 'granted' || ack.body.grant_id !== grant.grantId) throw new Error('the ack is not for this grant')
+    const credential = ack.json<Json>('delegation') ?? {}
+    await checkGrantedDelegation(agentContext, credential, grant.credential)
+    const updated = await updateGrant(agentContext, grant.grantId, (g) =>
+      g.status === 'pending' ? { ...g, status: 'active', pendingUntil: undefined, credential } : g
+    )
+    return updated ?? grant
+  }
+
+  private async pendingGrant(agentContext: AgentContext, threadId: string | undefined, connection: DidCommConnectionRecord) {
+    return (await findGrants(agentContext)).find(
+      (g) => g.status === 'pending' && g.requestId === threadId && g.connectionId === connection.id
+    )
+  }
+
+  private async lateAck(agentContext: AgentContext, ack: ReceivedMessage, connection: DidCommConnectionRecord) {
+    const grant = await this.pendingGrant(agentContext, ack.threadId, connection)
+    if (!grant) return
+    try {
+      this.emit(agentContext, await this.activateGrant(agentContext, ack, grant), 'granted')
+    } catch (error) {
+      agentContext.config.logger.warn(`CAWG Sign-off: refused an ack for ${grant.grantId}: ${(error as Error).message}`)
+    }
+  }
+
+  private async lateProblem(agentContext: AgentContext, threadId: string | undefined, connection: DidCommConnectionRecord) {
+    const grant = await this.pendingGrant(agentContext, threadId, connection)
+    if (!grant) return
+    const updated = await updateGrant(agentContext, grant.grantId, (g) => ({ ...g, status: 'failed' }))
+    if (updated) this.emit(agentContext, updated, 'failed')
+  }
+
+  /** A `notice` carries no proof: it counts only on the connection the grant was made on. */
+  private async recordNotice(agentContext: AgentContext, notice: ReceivedMessage, connection: DidCommConnectionRecord) {
+    const { logger } = agentContext.config
+    const grant = await findGrant(agentContext, String(notice.body.grant_id))
+    if (!grant || grant.connectionId !== connection.id) {
+      return logger.warn(`CAWG Sign-off: notice for an unknown grant ${String(notice.body.grant_id)}`)
+    }
+    try {
+      notice.checkTimes({ longest: DAY_SECONDS })
+      notice.checkShape(NOTICE_SHAPE)
+      if (NOTICE_SHAPE.body.some((name) => typeof notice.body[name] !== 'string')) throw new Error('a field is not text')
+      if (notice.body.agent !== grant.agent) throw new Error('it names another agent')
+    } catch (error) {
+      return logger.warn(`CAWG Sign-off: refused a notice for ${grant.grantId}: ${(error as Error).message}`)
+    }
+    const { asset_sha256, manifest_label, signed_at, agent } = notice.body as Record<string, string>
+    const updated = await updateGrant(agentContext, grant.grantId, (g) => ({
       ...g,
       notices: [
-        ...g.notices.filter((n) => n.manifestLabel !== notice.manifest_label),
+        ...g.notices.filter((n) => n.manifestLabel !== manifest_label),
         {
-          manifestLabel: notice.manifest_label,
-          assetSha256: notice.asset_sha256,
-          signedAt: notice.signed_at,
-          agent: notice.agent,
+          manifestLabel: manifest_label,
+          assetSha256: asset_sha256,
+          signedAt: signed_at,
+          agent,
           receivedAt: new Date().toISOString(),
         },
       ],
     }))
-    if (grant) this.emit(agentContext, grant, 'notice')
-    else agentContext.config.logger.warn(`CAWG Sign-off: notice for an unknown grant ${notice.grant_id}`)
+    if (updated) this.emit(agentContext, updated, 'notice')
   }
 
-  private async recordRevoked(agentContext: AgentContext, revoke: SignoffRevokeMessage) {
-    const grant = await updateGrant(agentContext, revoke.grant_id, (g) =>
+  /** The requester says it revoked a grant: signed by a key that its did:web lists now, on the grant's connection. */
+  private async recordRevoked(agentContext: AgentContext, revoke: ReceivedMessage, connection: DidCommConnectionRecord) {
+    const grant = await findGrant(agentContext, String(revoke.body.grant_id))
+    if (grant?.status === 'revoked') return
+    const trust = this.trust(agentContext)
+    try {
+      revoke.checkTimes({ longest: DAY_SECONDS })
+      revoke.checkShape(REVOKE_SHAPE)
+      if (!grant || grant.connectionId !== connection.id || !grant.requestId || grant.requestId !== revoke.body.request_id) {
+        throw new Error('it is not for a grant made with this requester')
+      }
+      await verifyDidWebProof(agentContext, trust.resolveDid, revoke.plaintext, grant.requesterDid, {
+        type: SIGNOFF_PROOF_TYPE,
+        id: 'proof',
+      })
+    } catch (error) {
+      agentContext.config.logger.warn(`CAWG Sign-off: refused a revocation: ${(error as Error).message}`)
+      await this.send(agentContext, connection, {
+        type: PROBLEM_REPORT_TYPE,
+        pthid: revoke.id,
+        expires_time: Math.floor(Date.now() / 1000) + PING_SECONDS,
+        body: { code: SignoffProblem.keyBinding, comment: 'the revocation could not be verified' },
+      }).catch(() => undefined)
+      return
+    }
+    // The notice says what the requester did; the status list is what others go by
+    const revokedStatus = await trust.credentialStatus(grant.credential.credentialStatus as StatusEntry)
+    const updated = await updateGrant(agentContext, grant.grantId, (g) =>
       g.status === 'revoked'
         ? g
         : {
             ...g,
             status: 'revoked',
             revokedBy: 'requester',
-            revokedReason: revoke.reason,
+            revokedReason: revoke.text('reason'),
             revokedAt: new Date().toISOString(),
+            revokedStatus,
           }
     )
-    if (grant) this.emit(agentContext, grant, 'revoked')
+    if (updated) this.emit(agentContext, updated, 'revoked')
   }
 }

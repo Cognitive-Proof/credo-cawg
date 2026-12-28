@@ -2,13 +2,12 @@ import { createHash } from 'node:crypto'
 
 import {
   addProof,
-  ed25519Jwk,
   isEd25519DidKey,
   privateTermsDigest,
   verifyProofs,
   walletKeySigner,
 } from '../../src/signoff/index.js'
-import { jcs } from '../../src/cert-enroll/index.js'
+import { ed25519Jwk, jcs } from '../../src/common/index.js'
 import { fakeAgentContext } from '../helpers.js'
 
 const { agentContext, newKey } = fakeAgentContext()
@@ -84,9 +83,13 @@ describe('did:key', () => {
 
 describe('privateTermsDigest', () => {
   test('is base64(SHA-256(salt || JCS(agreement)))', () => {
-    const salt = Buffer.from('0123456789abcdef').toString('base64')
+    const salt = Buffer.alloc(32, 7).toString('base64')
     const agreement = { fee: 100, territory: 'worldwide' }
     const expected = createHash('sha256').update(Buffer.from(salt, 'base64')).update(jcs(agreement)).digest('base64')
     expect(privateTermsDigest(salt, agreement)).toBe(expected)
+    // Not 32 bytes, or not canonical base64
+    for (const bad of [Buffer.alloc(16).toString('base64'), salt.replace(/=$/, ''), 42 as never]) {
+      expect(() => privateTermsDigest(bad, agreement)).toThrow()
+    }
   })
 })

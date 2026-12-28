@@ -1,11 +1,7 @@
 // A Credo module for the requester's side of CAWG Sign-off 1.0 (DIDComm v2): it carries the messages between an
 // exchange (CawgSignoffRequester) and the wallet that took its invitation.
-//
-// Credo hands on a message in its own v1-like shape, but a wallet's proof covers the message as it was sent. So the
-// module keeps each plaintext as it comes out of its envelope, and exchanges read those.
 import {
   type AgentContext,
-  areEquivalentDidPeer4Forms,
   type DependencyManager,
   EventEmitter,
   type Module,
@@ -20,12 +16,13 @@ import {
   type DidCommMessageProcessedEvent,
   DidCommMessageSender,
   DidCommProtocol,
-  DidCommV2EnvelopeService,
   type DidCommV2PlaintextMessage,
   getOutboundDidCommMessageContext,
   parseMessageType,
 } from '@credo-ts/didcomm'
 
+import { PlaintextStore, type ReceivedMessage } from '../../common/messages.js'
+import { makeTrust, type Trust, type TrustOverrides } from '../../common/trust.js'
 import { SignoffInboundMessage } from '../CawgSignoffModule.js'
 import { SignoffOutboundMessage } from '../outbound.js'
 import { SIGNOFF_PIURI, SIGNOFF_TYPES } from '../protocol.js'
@@ -43,28 +40,26 @@ export class SignoffSignatureMessage extends SignoffInboundMessage {
   public readonly type = SignoffSignatureMessage.type.messageTypeUri
 }
 
-export type SignoffOutgoing = Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string }
+export type SignoffOutgoing = Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string; expires_time: number }
 
-/** Plaintexts kept until their message is processed; those of messages Credo refuses are dropped as others arrive. */
-const MAX_PLAINTEXTS = 500
 /** Messages a wallet can send ahead of what the exchange waits for. */
 const MAX_QUEUED = 20
 
 /** The messages of the one wallet that took an invitation. */
 export class SignoffChannel {
-  private readonly ready: DidCommV2PlaintextMessage[] = []
-  private waiting?: { resolve: (message: DidCommV2PlaintextMessage) => void; reject: (error: Error) => void }
+  private readonly ready: ReceivedMessage[] = []
+  private waiting?: { resolve: (message: ReceivedMessage) => void; reject: (error: Error) => void }
   private closed?: Error
   /** Set once a wallet has taken the invitation. */
   public connection?: DidCommConnectionRecord
 
-  public push(message: DidCommV2PlaintextMessage) {
+  public push(message: ReceivedMessage) {
     if (this.waiting) this.waiting.resolve(message)
     else if (this.ready.length < MAX_QUEUED) this.ready.push(message)
   }
 
   /** The wallet's next message; rejects with `late()` after `ms`, or when the channel is closed. */
-  public next(ms: number, late: () => Error): Promise<DidCommV2PlaintextMessage> {
+  public next(ms: number, late: () => Error): Promise<ReceivedMessage> {
     if (this.closed) return Promise.reject(this.closed)
     const ready = this.ready.shift()
     if (ready) return Promise.resolve(ready)
@@ -92,8 +87,14 @@ export class SignoffChannel {
 export class CawgSignoffRequesterModule implements Module {
   /** By out-of-band record. */
   private readonly channels = new Map<string, SignoffChannel>()
-  private readonly plaintexts = new Map<string, DidCommV2PlaintextMessage>()
   private readonly initialized = new WeakSet<object>()
+
+  /** `trust` replaces how DIDs are resolved and the status of certificates is checked, for example in tests. */
+  public constructor(public readonly options: { trust?: TrustOverrides } = {}) {}
+
+  public trust(agentContext: AgentContext): Trust {
+    return makeTrust(agentContext, this.options.trust)
+  }
 
   public register(dependencyManager: DependencyManager) {
     dependencyManager.registerInstance(CawgSignoffRequesterModule, this)
@@ -104,16 +105,7 @@ export class CawgSignoffRequesterModule implements Module {
     if (this.initialized.has(deps)) return
     this.initialized.add(deps)
 
-    const envelopes = deps.resolve(DidCommV2EnvelopeService)
-    const unpack = envelopes.unpack.bind(envelopes)
-    envelopes.unpack = async (...args) => {
-      const result = await unpack(...args)
-      if (this.channels.size) {
-        this.plaintexts.set(result.plaintext.id, JSON.parse(JSON.stringify(result.plaintext)))
-        if (this.plaintexts.size > MAX_PLAINTEXTS) this.plaintexts.delete([...this.plaintexts.keys()][0])
-      }
-      return result
-    }
+    const plaintexts = PlaintextStore.for(agentContext)
 
     deps
       .resolve(DidCommMessageHandlerRegistry)
@@ -130,23 +122,17 @@ export class CawgSignoffRequesterModule implements Module {
     deps
       .resolve(EventEmitter)
       .on<DidCommMessageProcessedEvent>(DidCommEventTypes.DidCommMessageProcessed, ({ payload }) =>
-        this.received(payload.message.id, payload.connection)
+        this.received(plaintexts.get(payload.message.id, payload.connection), payload.connection)
       )
   }
 
-  private received(messageId: string, connection?: DidCommConnectionRecord) {
-    const plaintext = this.plaintexts.get(messageId)
-    this.plaintexts.delete(messageId)
+  private received(message?: ReceivedMessage, connection?: DidCommConnectionRecord) {
     const channel = connection?.outOfBandId ? this.channels.get(connection.outOfBandId) : undefined
-    if (!plaintext || !connection || !channel) return
-    // Credo has authenticated the sender as the connection's peer; ids are the senders' choice, so check that the
-    // plaintext kept under this one is the same peer's
-    if (!plaintext.from || !connection.theirDid) return
-    if (!areEquivalentDidPeer4Forms(plaintext.from, connection.theirDid)) return
+    if (!message || !connection || !channel) return
     // The first wallet to take the invitation has it
     if (channel.connection && channel.connection.id !== connection.id) return
     channel.connection = connection
-    channel.push(plaintext)
+    channel.push(message)
   }
 
   /** Whether an exchange is open. A service can refuse WebSockets while there is none. */

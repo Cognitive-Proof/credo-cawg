@@ -33,9 +33,7 @@ function protectedHeader(options: SigOptions = {}) {
 
 function sigStructure(labels: string[], options: SigOptions = {}) {
   const payload = encode(signerPayload(labels, options))
-  const headers = new Map<number, unknown>([[1, options.alg ?? -8]])
-  if (options.x5chain) headers.set(33, options.x5chain)
-  const protectedBytes = options.withProtected === false ? new Uint8Array() : encode(headers)
+  const protectedBytes = protectedHeader({ x5chain: [leaf, root], ...options })
   return new Uint8Array(encode(['Signature1', protectedBytes, new Uint8Array(), payload]))
 }
 
@@ -107,6 +105,13 @@ describe('checkSigStructure', () => {
   test('accepts an x5chain that is the chain sent, with or without the root', () => {
     expect(check(sigStructure(['c2pa.hash.data'], { x5chain: [leaf, root] }), expect_([]))).not.toThrow()
     expect(check(sigStructure(['c2pa.hash.data'], { x5chain: [leaf] }), expect_([]))).not.toThrow()
+  })
+
+  test('refuses a missing x5chain, external_aad, and two hard bindings', () => {
+    expect(check(sigStructure(['c2pa.hash.data'], { x5chain: undefined }), expect_([]))).toThrow('x5chain')
+    const aad = encode(['Signature1', protectedHeader({ x5chain: leaf }), new Uint8Array(1), encode(signerPayload([]))])
+    expect(() => decodeSigStructure(new Uint8Array(aad))).toThrow('external data')
+    expect(check(sigStructure(['c2pa.hash.data', 'c2pa.hash.bmff.v3']), expect_([]))).toThrow('hard')
   })
 
   test('refuses an x5chain that is not the chain sent', () => {

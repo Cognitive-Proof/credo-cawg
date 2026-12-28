@@ -1,42 +1,66 @@
 // One certificate enrollment, as a wallet's screens drive it:
 //
 //   const { enrollment, step } = await CertEnrollment.start(agentContext, { invitationUrl, email, acceptedRoots })
-//   step.step === 'code'     → ask for the emailed code, then enrollment.submitCode(code) → the next step
-//   step.step === 'confirm'  → show step.fingerprint big; enrollment.waitForIssue() → issued, once the person
-//                              confirmed it on the CA's website
-//   step.step === 'issued'   → step.certificate is checked, acked and stored
+//   step.step === 'approve-ca' → the CA proved it is step.ca, but isn't in `trustedCas`: ask the person, then
+//                                enrollment.approveCa() → the next step
+//   step.step === 'code'       → show step.ca and step.fingerprint beside the code field. The person confirms that both
+//                                match the email: enrollment.submitCode(code, { matchesEmail: true }) → the next step
+//   step.step === 'confirm'    → show step.fingerprint big; enrollment.waitForIssue() → issued, once the person
+//                                confirmed it on the CA's website
+//   step.step === 'issued'     → step.certificate is checked, stored and acked
 //
-// Spec: CAWG Certificate Enrollment 1.0. The CA's integration brief: ca-example-cawg/docs/wallet-integration.md.
+// Spec: CAWG Certificate Enrollment 1.0, draft revision 3. The CA's integration brief:
+// ca-example-cawg/docs/wallet-integration.md.
 import { type AgentContext, DidKey, Kms, TypedArrayEncoder, X509Api } from '@credo-ts/core'
 import {
   type DidCommConnectionRecord,
   DidCommConnectionsApi,
   DidCommOutOfBandApi,
   type DidCommOutOfBandRecord,
+  type DidCommV2PlaintextMessage,
 } from '@credo-ts/didcomm'
 
-import { type CertEnrollIssueMessage, CertEnrollModule, type CertEnrollReceived } from './CertEnrollModule.js'
-import { type CawgCertificate, CertificateChainError, checkIssuedChain, saveCawgCertificate } from './certificates.js'
+import { didWebName, verifyDidWebProof } from '../common/didWeb.js'
+import { attachmentBase64, MessageError, type MessageShape, type ReceivedMessage } from '../common/messages.js'
+import { attachProof, didKeyMethod, type ProofSigner } from '../common/proof.js'
+import { CertEnrollModule, type CertEnrollReceived } from './CertEnrollModule.js'
 import {
-  attachProof,
+  type CawgCertificate,
+  CertificateChainError,
+  checkIssueBody,
+  checkIssuedChain,
+  pemCertificates,
+  saveCawgCertificate,
+} from './certificates.js'
+import {
+  CA_PROOF_ID,
   CERT_ENROLL_GOAL_CODE,
   CERT_ENROLL_TYPES,
   CertEnrollProblem,
   keyFingerprint,
   PROBLEM_REPORT_TYPE,
-  type ProofSigner,
+  PROOF_ID,
+  PROOF_STATEMENT_TYPE,
 } from './protocol.js'
 
 /** How long to wait for the CA to answer a message. */
 export const CERT_ENROLL_REPLY_MS = 60_000
-/** How long to wait for the person to confirm the fingerprint on the website. */
-export const CERT_ENROLL_CONFIRM_MS = 15 * 60_000
+/** How long the whole exchange may take, the person included: the request's `expires_time`. */
+export const CERT_ENROLL_EXCHANGE_MS = 60 * 60_000
 
+/** The longest a challenge may wait for its response, in seconds. */
+const MAX_CHALLENGE_SECONDS = { 'email-code': 600, enrollment: 900 } as const
+type Method = keyof typeof MAX_CHALLENGE_SECONDS
+
+/** `ca` is the CA's domain, proved; `fingerprint` is that of the wallet's own key. */
 export type CertEnrollStep =
-  /** Ask for the code emailed to `sentTo`; `retry` says why the last one was refused. */
-  | { step: 'code'; sentTo: string; retry?: string }
+  /** The CA is not one the wallet trusts already: ask the person whether to go on with it. */
+  | { step: 'approve-ca'; ca: string; caDid: string; fingerprint: string }
+  /** Ask for the code emailed to `sentTo`, and whether the email names this `ca` and `fingerprint`; `retry` says why the
+   *  last code was refused. */
+  | { step: 'code'; ca: string; fingerprint: string; sentTo: string; retry?: string }
   /** Show `fingerprint`: the person compares it with the CA's website and confirms there. */
-  | { step: 'confirm'; fingerprint: string }
+  | { step: 'confirm'; ca: string; fingerprint: string }
   | { step: 'issued'; certificate: CawgCertificate }
 
 export interface CertEnrollOptions {
@@ -45,6 +69,8 @@ export interface CertEnrollOptions {
   email: string
   /** base64url(SHA-256(DER)) of the CA roots the wallet trusts. */
   acceptedRoots: string[]
+  /** The did:web of each CA to go on with without asking the person. */
+  trustedCas?: string[]
 }
 
 /** The CA refused (its problem report), or the wallet refused the certificate. Show `message` to the person. */
@@ -59,9 +85,20 @@ export class CertEnrollError extends Error {
 
 export const isCertEnrollInvitation = (goalCode?: string) => goalCode === CERT_ENROLL_GOAL_CODE
 
+interface Challenge {
+  caDid: string
+  nonce: string
+  method: Method
+  sentTo: string
+  /** `expires_time`: when the response must have arrived. */
+  expiresTime: number
+}
+
 export class CertEnrollment {
-  private method = ''
   private finished = false
+  private threadId = ''
+  private challenge?: Challenge
+  private caApproved = false
 
   private constructor(
     private readonly agentContext: AgentContext,
@@ -69,8 +106,8 @@ export class CertEnrollment {
     private readonly outOfBandRecord: DidCommOutOfBandRecord,
     private readonly connection: DidCommConnectionRecord,
     private readonly key: { keyId: string; publicJwk: Kms.PublicJwk; didKey: string },
-    private readonly threadId: string,
-    private readonly nonce: string
+    /** The request's `expires_time`: nothing in the exchange may outlast it. */
+    private readonly deadline: number
   ) {}
 
   private get module() {
@@ -112,61 +149,64 @@ export class CertEnrollment {
       .resolve(X509Api)
       .createCertificateSigningRequest({ subjectPublicKey: publicJwk, subject: { commonName: `mailto:${email}` } })
 
-    const module = deps.resolve(CertEnrollModule)
-    const request = await module.send(agentContext, connectionRecord, {
-      type: CERT_ENROLL_TYPES.request,
-      pthid: invitation.id,
-      body: {
-        profile: 'participant',
-        identifier: `mailto:${email}`,
-        key: key.didKey,
-        // The CA uses `enrollment` for an invitation from its website, `email-code` for a public one
-        proofing: ['enrollment', 'email-code'],
-      },
-      attachments: [
-        {
-          id: 'csr',
-          media_type: 'application/pkcs10',
-          data: { base64: TypedArrayEncoder.toBase64(csr.rawCertificateRequest) },
-        },
-      ],
-    })
-
-    const challenge = await module.next(connectionRecord.id, CERT_ENROLL_REPLY_MS)
-    if (challenge.kind !== 'challenge') throw unexpected(challenge, 'a challenge')
     const enrollment = new CertEnrollment(
       agentContext,
       { ...options, email },
       outOfBandRecord,
       connectionRecord,
       key,
-      request.id,
-      challenge.message.nonce
+      Math.floor((Date.now() + CERT_ENROLL_EXCHANGE_MS) / 1000)
     )
-    enrollment.method = challenge.message.method
-
-    if (enrollment.method === 'email-code') {
-      return { enrollment, step: { step: 'code', sentTo: challenge.message.sent_to ?? email } }
+    try {
+      const request = await enrollment.send({
+        type: CERT_ENROLL_TYPES.request,
+        pthid: invitation.id,
+        body: {
+          profile: 'participant',
+          identifier: `mailto:${email}`,
+          key: key.didKey,
+          // The CA uses `enrollment` for an invitation from its website, `email-code` for a public one
+          proofing: ['enrollment', 'email-code'],
+        },
+        attachments: [
+          {
+            id: 'csr',
+            media_type: 'application/pkcs10',
+            data: { base64: attachmentBase64(csr.rawCertificateRequest) },
+          },
+        ],
+      })
+      enrollment.threadId = request.id
+      const received = await enrollment.next(CERT_ENROLL_REPLY_MS)
+      if (received.kind !== 'challenge') throw unexpected(received, 'a challenge')
+      enrollment.challenge = await enrollment.checkChallenge(received.message)
+      return { enrollment, step: await enrollment.trustStep() }
+    } catch (error) {
+      await enrollment.close()
+      throw error
     }
-    if (enrollment.method === 'enrollment') {
-      await enrollment.respond({})
-      const status = await module.next(connectionRecord.id, CERT_ENROLL_REPLY_MS)
-      if (status.kind !== 'status') throw unexpected(status, 'a fingerprint to confirm')
-      const fingerprint = status.message.fingerprint ?? ''
-      if (fingerprint !== keyFingerprint(key.didKey)) {
-        throw new CertEnrollError(`The certificate authority shows ${fingerprint}, which is not this wallet's key`)
-      }
-      return { enrollment, step: { step: 'confirm', fingerprint } }
-    }
-    throw new CertEnrollError(`The certificate authority asked for ${enrollment.method}, which this wallet can't do`)
   }
 
-  /** `email-code`: sends the code the person typed. */
-  public async submitCode(code: string): Promise<CertEnrollStep> {
-    await this.respond({ code: code.trim() })
-    const next = await this.module.next(this.connection.id, CERT_ENROLL_REPLY_MS)
+  /** `approve-ca`: the person goes on with this CA. */
+  public async approveCa(): Promise<CertEnrollStep> {
+    this.caApproved = true
+    return this.trustStep()
+  }
+
+  /** `email-code`: sends the code the person typed. `matchesEmail` says that they confirmed that the email names the
+   *  CA's domain and the fingerprint shown beside the code field: otherwise somebody else may be asking for a
+   *  certificate with their address. */
+  public async submitCode(code: string, confirmation: { matchesEmail: true }): Promise<CertEnrollStep> {
+    const { method, sentTo, caDid } = this.trusted()
+    if (method !== 'email-code') throw new CertEnrollError('The certificate authority did not ask for a code')
+    if (confirmation?.matchesEmail !== true) {
+      throw new CertEnrollError('Confirm that the email names the same certificate authority and fingerprint first')
+    }
+    await this.respond({ code: code.replace(/[\s-]+/g, '').toUpperCase() })
+    const next = await this.next(CERT_ENROLL_REPLY_MS)
     if (next.kind === 'problem' && next.code === CertEnrollProblem.wrongCode) {
-      return { step: 'code', sentTo: this.options.email, retry: next.comment || 'That code is not right' }
+      const retry = next.comment || 'That code is not right'
+      return { step: 'code', ca: didWebName(caDid), fingerprint: this.fingerprint, sentTo, retry }
     }
     if (next.kind !== 'issue') throw unexpected(next, 'the certificate')
     return this.accept(next.message)
@@ -174,9 +214,128 @@ export class CertEnrollment {
 
   /** `enrollment`: waits for the person to confirm the fingerprint on the website, then for the certificate. */
   public async waitForIssue(): Promise<CertEnrollStep> {
-    const next = await this.module.next(this.connection.id, CERT_ENROLL_CONFIRM_MS)
-    if (next.kind !== 'issue') throw unexpected(next, 'the certificate')
-    return this.accept(next.message)
+    this.trusted()
+    for (;;) {
+      const next = await this.next(this.deadline * 1000 - Date.now())
+      if (next.kind === 'status') {
+        this.check(next.message, { body: ['state', 'fingerprint'] })
+        if (next.message.body.fingerprint !== this.fingerprint) {
+          await this.refuse(
+            CertEnrollProblem.notConfirmed,
+            `The certificate authority shows ${String(next.message.body.fingerprint)}, which is not this wallet's key`
+          )
+        }
+        continue
+      }
+      if (next.kind !== 'issue') throw unexpected(next, 'the certificate')
+      return this.accept(next.message)
+    }
+  }
+
+  /** The fingerprint of the key being certified. */
+  public get fingerprint() {
+    return keyFingerprint(this.key.didKey)
+  }
+
+  /** Checks the challenge: first who sent it, then what it asks. */
+  private async checkChallenge(message: ReceivedMessage): Promise<Challenge> {
+    const { ca_did: caDid, nonce, method, alg, sent_to: sentTo } = message.body
+    try {
+      message.checkTimes({ deadline: this.deadline })
+      if (typeof caDid !== 'string') throw new Error('the challenge names no certificate authority')
+      await verifyDidWebProof(
+        this.agentContext,
+        this.module.trust(this.agentContext).resolveDid,
+        message.plaintext,
+        caDid,
+        { type: PROOF_STATEMENT_TYPE, id: CA_PROOF_ID }
+      )
+    } catch (error) {
+      const code = error instanceof MessageError ? problemOf(error) : CertEnrollProblem.caUnverified
+      return this.refuse(code, `The certificate authority could not be verified: ${(error as Error).message}`)
+    }
+    if (typeof method !== 'string' || !Object.hasOwn(MAX_CHALLENGE_SECONDS, method)) {
+      return this.refuse(
+        CertEnrollProblem.unexpectedMessage,
+        `The certificate authority asked for ${String(method)}, which this wallet can't do`
+      )
+    }
+    const byCode = method === 'email-code'
+    this.check(
+      message,
+      { body: ['ca_did', 'nonce', 'method', 'alg', ...(byCode ? ['sent_to'] : [])], attachments: [CA_PROOF_ID] },
+      MAX_CHALLENGE_SECONDS[method as Method]
+    )
+    if (typeof nonce !== 'string' || !/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(nonce)) {
+      return this.refuse(CertEnrollProblem.unexpectedMessage, 'The challenge has no usable nonce')
+    }
+    if (!Array.isArray(alg) || !alg.includes('EdDSA')) {
+      return this.refuse(CertEnrollProblem.unexpectedMessage, 'The certificate authority does not take EdDSA')
+    }
+    return {
+      caDid: caDid as string,
+      nonce,
+      method: method as Method,
+      sentTo: typeof sentTo === 'string' ? sentTo : this.options.email,
+      expiresTime: message.expiresTime,
+    }
+  }
+
+  /** What comes after the challenge: nothing is sent to a CA that the wallet or the person doesn't trust. */
+  private async trustStep(): Promise<CertEnrollStep> {
+    if (!this.challenge) throw new CertEnrollError('There is no challenge to answer')
+    const { caDid, method, sentTo } = this.challenge
+    const ca = didWebName(caDid)
+    const { fingerprint } = this
+    if (!this.caApproved && !this.options.trustedCas?.includes(caDid)) return { step: 'approve-ca', ca, caDid, fingerprint }
+    this.caApproved = true
+    if (method === 'email-code') return { step: 'code', ca, fingerprint, sentTo }
+    await this.respond({})
+    return { step: 'confirm', ca, fingerprint }
+  }
+
+  private trusted(): Challenge {
+    if (!this.challenge || !this.caApproved) throw new CertEnrollError('The certificate authority is not approved yet')
+    return this.challenge
+  }
+
+  /** The CA's next message in this exchange. */
+  private async next(ms: number): Promise<CertEnrollReceived> {
+    const until = Date.now() + ms
+    for (;;) {
+      const received = await this.module.next(this.connection.id, Math.max(0, until - Date.now()))
+      if (received.kind === 'problem' || received.message.threadId === this.threadId) return received
+    }
+  }
+
+  /** Checks a message's times and shape, and refuses it if they don't hold. */
+  private check(message: ReceivedMessage, shape: MessageShape, longest?: number) {
+    try {
+      message.checkTimes({ deadline: this.deadline, longest })
+      message.checkShape(shape)
+    } catch (error) {
+      if (!(error instanceof MessageError)) throw error
+      throw new CertEnrollError(`The certificate authority sent a message this wallet refuses: ${error.message}`, problemOf(error))
+    }
+  }
+
+  private send(
+    msg: { type: string; body: Record<string, unknown> } & Pick<DidCommV2PlaintextMessage, 'thid' | 'pthid' | 'attachments'>,
+    expiresTime = this.deadline,
+    finish?: (addressed: DidCommV2PlaintextMessage) => Promise<DidCommV2PlaintextMessage>
+  ) {
+    return this.module.send(this.agentContext, this.connection, { ...msg, expires_time: expiresTime }, finish)
+  }
+
+  /** Ends the exchange with a problem report. */
+  private async refuse(code: string, comment: string): Promise<never> {
+    await this.send({ type: PROBLEM_REPORT_TYPE, pthid: this.threadId, body: { code, comment } }).catch(() => undefined)
+    throw new CertEnrollError(comment, code)
+  }
+
+  /** The person doesn't go on, for example because the email doesn't match. Then `close`. */
+  public async decline(reason = 'declined by the wallet user') {
+    if (!this.finished) await this.send({ type: CERT_ENROLL_TYPES.decline, thid: this.threadId, body: { reason } })
   }
 
   /** Ends the exchange: removes the connection to the CA, and the key if no certificate was stored for it. */
@@ -201,9 +360,8 @@ export class CertEnrollment {
 
   private signer(): ProofSigner {
     const kms = this.agentContext.dependencyManager.resolve(Kms.KeyManagementApi)
-    const fingerprint = this.key.didKey.slice('did:key:'.length)
     return {
-      kid: `${this.key.didKey}#${fingerprint}`,
+      kid: didKeyMethod(this.key.didKey),
       sign: async (data) =>
         (
           await kms.sign({
@@ -216,62 +374,69 @@ export class CertEnrollment {
     }
   }
 
-  private respond(extra: Record<string, unknown>) {
-    return this.module.send(
-      this.agentContext,
-      this.connection,
-      { type: CERT_ENROLL_TYPES.response, thid: this.threadId, body: { nonce: this.nonce, ...extra } },
-      (msg) => attachProof(msg, this.signer())
+  private async respond(extra: Record<string, unknown>) {
+    const { nonce, expiresTime } = this.trusted()
+    if (Date.now() / 1000 >= expiresTime) {
+      throw new CertEnrollError('The certificate authority’s challenge has expired. Start again', CertEnrollProblem.expired)
+    }
+    return this.send(
+      { type: CERT_ENROLL_TYPES.response, thid: this.threadId, body: { nonce, ...extra } },
+      this.deadline,
+      (msg) => attachProof(msg, this.signer(), { type: PROOF_STATEMENT_TYPE, id: PROOF_ID })
     )
   }
 
-  /** Checks the issued chain; acks and stores it, or refuses it with a problem report. */
-  private async accept(issue: CertEnrollIssueMessage): Promise<CertEnrollStep> {
-    const chain = issue.attachment('chain')?.data.base64
-    if (!chain) throw new CertEnrollError('The certificate authority sent no certificate')
-    const chainPem = TypedArrayEncoder.toUtf8String(TypedArrayEncoder.fromBase64(chain))
-
+  /** Checks the issued chain; stores and acks it, or refuses it with a problem report. */
+  private async accept(issue: ReceivedMessage): Promise<CertEnrollStep> {
+    this.check(issue, { body: ['serial', 'not_after'], optionalBody: ['assurance'], attachments: ['chain'] })
+    let chainPem: string
     let rootFingerprint: string
     try {
+      try {
+        chainPem = TypedArrayEncoder.toUtf8String(issue.bytes('chain') ?? new Uint8Array())
+      } catch {
+        throw new CertificateChainError('The certificate chain cannot be read')
+      }
       rootFingerprint = await checkIssuedChain(this.agentContext, chainPem, {
         publicJwk: this.key.publicJwk,
         email: this.options.email,
         acceptedRoots: this.options.acceptedRoots,
       })
+      checkIssueBody(pemCertificates(chainPem)[0], issue.body)
     } catch (error) {
       if (!(error instanceof CertificateChainError)) throw error
-      await this.module.send(this.agentContext, this.connection, {
-        type: PROBLEM_REPORT_TYPE,
-        pthid: this.threadId,
-        body: { code: CertEnrollProblem.chainMismatch, comment: error.message },
-      })
-      throw new CertEnrollError(error.message, CertEnrollProblem.chainMismatch)
+      return this.refuse(CertEnrollProblem.chainMismatch, error.message)
     }
 
-    await this.module.send(this.agentContext, this.connection, {
-      type: CERT_ENROLL_TYPES.ack,
-      thid: this.threadId,
-      body: { serial: issue.serial },
-    })
+    const { caDid, method } = this.trusted()
     const certificate: CawgCertificate = {
-      serial: issue.serial,
+      serial: issue.text('serial') as string,
       chainPem,
       keyId: this.key.keyId,
       didKey: this.key.didKey,
       email: this.options.email,
-      notAfter: issue.not_after,
-      assurance: issue.assurance,
-      method: this.method,
+      notAfter: issue.text('not_after') as string,
+      assurance: issue.text('assurance'),
+      method,
       rootFingerprint,
+      caDid,
       issuedAt: new Date().toISOString(),
     }
+    // Stored before the ack: once the CA has the ack, the wallet must not lose the certificate
     await saveCawgCertificate(this.agentContext, certificate)
     this.finished = true
+    await this.send({ type: CERT_ENROLL_TYPES.ack, thid: this.threadId, body: { serial: certificate.serial } })
     return { step: 'issued', certificate }
   }
 }
 
+const problemOf = (error: MessageError) =>
+  error.kind === 'expired' ? CertEnrollProblem.expired : CertEnrollProblem.unexpectedMessage
+
 function unexpected(received: CertEnrollReceived, expected: string) {
   if (received.kind === 'problem') return new CertEnrollError(received.comment || received.code, received.code)
+  if (received.kind === 'decline') {
+    return new CertEnrollError(received.message.text('reason') ?? 'The certificate authority declined')
+  }
   return new CertEnrollError(`The certificate authority sent ${received.kind} instead of ${expected}`)
 }

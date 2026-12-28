@@ -1,6 +1,7 @@
-// CAWG Certificate Enrollment 1.0: message types, problem codes, and the `proof` attachment.
+// CAWG Certificate Enrollment 1.0, draft revision 3: message types, problem codes and the key fingerprint.
 import { Hasher, TypedArrayEncoder } from '@credo-ts/core'
-import type { DidCommV2PlaintextMessage } from '@credo-ts/didcomm'
+
+import { ed25519Jwk } from '../common/proof.js'
 
 export const CERT_ENROLL_PIURI = 'https://cawg.io/protocols/cawg-cert-enroll/1.0'
 export const CERT_ENROLL_TYPES = {
@@ -11,18 +12,25 @@ export const CERT_ENROLL_TYPES = {
   issue: `${CERT_ENROLL_PIURI}/issue`,
   ack: `${CERT_ENROLL_PIURI}/ack`,
   revoke: `${CERT_ENROLL_PIURI}/revoke`,
+  decline: `${CERT_ENROLL_PIURI}/decline`,
 } as const
 export const CERT_ENROLL_GOAL_CODE = 'cawg.cert-enroll'
 export const PROBLEM_REPORT_TYPE = 'https://didcomm.org/report-problem/2.0/problem-report'
 export const PROOF_STATEMENT_TYPE = `${CERT_ENROLL_PIURI}/proof`
 export const PROOF_ID = 'proof'
-export const PRIOR_PROOF_ID = 'prior-proof'
+/** The attachment with which a CA proves, on its `challenge`, that it is its `ca_did`. */
+export const CA_PROOF_ID = 'ca-proof'
 
 export const CertEnrollProblem = {
   /** A wrong email code: the wallet may send another `response`. */
   wrongCode: 'e.m.msg.cawg-cert-enroll.proofing-failed',
   /** The wallet refuses the issued chain; the CA then revokes it. */
   chainMismatch: 'e.p.msg.cawg-cert-enroll.chain-mismatch',
+  /** The challenge's `ca-proof` does not hold. */
+  caUnverified: 'e.p.msg.cawg-cert-enroll.ca-unverified',
+  expired: 'e.p.msg.cawg-cert-enroll.expired',
+  notConfirmed: 'e.p.msg.cawg-cert-enroll.not-confirmed',
+  unexpectedMessage: 'e.p.msg.cawg-cert-enroll.unexpected-message',
 } as const
 
 /** The proofing methods. */
@@ -30,86 +38,19 @@ export type CertEnrollMethod = 'enrollment' | 'email-code' | 'did-web' | 'renewa
 
 /** The documentSigning extended key usage, which the issued certificate must have. */
 export const EKU_DOCUMENT_SIGNING = '1.3.6.1.5.5.7.3.36'
+export const EKU_EMAIL_PROTECTION = '1.3.6.1.5.5.7.3.4'
 
-/** RFC 8785 JSON Canonicalization Scheme for JSON values: object keys sorted by UTF-16 code units (JavaScript's
- *  default sort), everything else as `JSON.stringify` writes it (ECMAScript number and string serialization). */
-export function jcs(value: unknown): string {
-  if (value === null || typeof value !== 'object') {
-    const text = JSON.stringify(value)
-    if (text === undefined) throw new Error('JCS: value is not JSON')
-    return text
-  }
-  if (Array.isArray(value)) return `[${value.map(jcs).join(',')}]`
-  const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([, v]) => v !== undefined)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${jcs(v)}`).join(',')}}`
+/** The DER of an Ed25519 SubjectPublicKeyInfo, up to the 32 bytes of the key. */
+const ED25519_SPKI_PREFIX = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+/** The first 16 bytes of the SHA-256 of an Ed25519 key's DER SubjectPublicKeyInfo, as uppercase hex in groups of four:
+ *  what the CA's email and website show for the key, and the wallet for its own. */
+export function keyFingerprint(didKey: string): string {
+  const key = TypedArrayEncoder.fromBase64Url(ed25519Jwk(didKey).x)
+  const digest = Hasher.hash(new Uint8Array([...ED25519_SPKI_PREFIX, ...key]), 'sha-256').slice(0, 16)
+  const hex = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('').toUpperCase()
+  return (hex.match(/.{4}/g) as string[]).join(' ')
 }
-
-const utf8 = (text: string) => TypedArrayEncoder.fromUtf8String(text)
-const b64url = (bytes: Uint8Array) => TypedArrayEncoder.toBase64Url(bytes)
-const sha256 = (bytes: Uint8Array) => Hasher.hash(bytes, 'sha-256')
-
-/** Signs bytes with the key being proved: EdDSA (Ed25519). */
-export interface ProofSigner {
-  /** The key's verification method, `did:key:z6Mk…#z6Mk…` (or of a requester's did:web). */
-  kid: string
-  sign: (data: Uint8Array) => Promise<Uint8Array>
-}
-
-/** What a proof signs: the message's addressing and the SHA-256 of JCS of its body and of every other attachment's
- *  data. Proof attachments (`proofIds`) are left out, so `proof` and `prior-proof` sign the same statement. */
-export function proofStatement(
-  msg: DidCommV2PlaintextMessage,
-  statementType: string = PROOF_STATEMENT_TYPE,
-  proofIds: readonly string[] = [PROOF_ID, PRIOR_PROOF_ID]
-) {
-  const attachments: Record<string, string> = {}
-  ;(msg.attachments ?? []).forEach((a, n) => {
-    if (a.id !== undefined && proofIds.includes(a.id)) return
-    attachments[a.id ?? `#${n}`] = b64url(sha256(utf8(jcs(a.data))))
-  })
-  return {
-    type: statementType,
-    message: { id: msg.id, type: msg.type, thid: msg.thid ?? null, from: msg.from ?? null, to: msg.to ?? null },
-    body_sha256: b64url(sha256(utf8(jcs(msg.body ?? {})))),
-    attachments_sha256: attachments,
-  }
-}
-
-/** Adds a proof attachment (`proof`, or `prior-proof` for the old key in a renewal) to `msg`, whose addressing,
- *  body and other attachments must be final. The JWS is compact with a detached payload: EdDSA over JCS of the
- *  statement. `statementType` is the protocol's proof type (CAWG Sign-off has its own). */
-export async function attachProof(
-  msg: DidCommV2PlaintextMessage,
-  signer: ProofSigner,
-  id: typeof PROOF_ID | typeof PRIOR_PROOF_ID = PROOF_ID,
-  statementType: string = PROOF_STATEMENT_TYPE
-): Promise<DidCommV2PlaintextMessage> {
-  return attachStatement(msg, signer, id, proofStatement(msg, statementType))
-}
-
-/** Adds `statement` about `msg`, signed by `signer`, as the attachment `id`. */
-export async function attachStatement(
-  msg: DidCommV2PlaintextMessage,
-  signer: ProofSigner,
-  id: string,
-  statement: ReturnType<typeof proofStatement>
-): Promise<DidCommV2PlaintextMessage> {
-  if (!msg.from || !msg.to) throw new Error('set from and to before adding a proof')
-  const header = b64url(utf8(jcs({ alg: 'EdDSA', kid: signer.kid })))
-  const signature = await signer.sign(utf8(`${header}.${b64url(utf8(jcs(statement)))}`))
-  return {
-    ...msg,
-    attachments: [
-      ...(msg.attachments ?? []).filter((a) => a.id !== id),
-      { id, media_type: 'application/json', data: { json: statement, jws: `${header}..${b64url(signature)}` } },
-    ],
-  }
-}
-
-/** The 8 characters the CA shows for a key: those after `did:key:z6Mk` in its did:key. */
-export const keyFingerprint = (didKey: string) => didKey.slice('did:key:z6Mk'.length, 'did:key:z6Mk'.length + 8)
 
 /** Whether `url` is an out-of-band invitation with goal code `cawg.cert-enroll`, read from its `_oob` or `oob`
  *  parameter without Credo, so it is recognized even with DIDComm v2 off. */

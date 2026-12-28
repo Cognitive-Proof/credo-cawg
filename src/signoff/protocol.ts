@@ -1,5 +1,7 @@
-// CAWG Sign-off 1.0 (DIDComm v2): message types, goal codes, problem codes and the shapes of a `request`.
+// CAWG Sign-off 1.0, draft revision 3 (DIDComm v2): message types, goal codes, problem codes and the shapes of a `request`.
 import { TypedArrayEncoder } from '@credo-ts/core'
+
+import type { StatusEntry } from '../common/trust.js'
 
 export const SIGNOFF_PIURI = 'https://cawg.io/protocols/cawg-signoff/1.0'
 export const SIGNOFF_TYPES = {
@@ -13,6 +15,7 @@ export const SIGNOFF_TYPES = {
   notice: `${SIGNOFF_PIURI}/notice`,
   revoke: `${SIGNOFF_PIURI}/revoke`,
   withdraw: `${SIGNOFF_PIURI}/withdraw`,
+  acceptance: `${SIGNOFF_PIURI}/acceptance`,
 } as const
 /** The type of the statement a Sign-off `proof` attachment signs. */
 export const SIGNOFF_PROOF_TYPE = `${SIGNOFF_PIURI}/proof`
@@ -32,6 +35,8 @@ export const SignoffProblem = {
   consentTampered: 'e.p.msg.cawg-signoff.consent-tampered',
   delegationInvalid: 'e.p.msg.cawg-signoff.delegation-invalid',
   delegationRevoked: 'e.p.msg.cawg-signoff.delegation-revoked',
+  /** Nothing current says whether a certificate or credential is still good. */
+  statusUnavailable: 'e.p.msg.cawg-signoff.status-unavailable',
   outOfScope: 'e.p.msg.cawg-signoff.out-of-scope',
   payloadMismatch: 'e.p.msg.cawg-signoff.payload-mismatch',
   /** The identity assertion returned in `ack` is not what the wallet signed. */
@@ -45,12 +50,15 @@ export const SignoffProblem = {
   signingFailed: 'e.p.me.cawg-signoff.signing-failed',
 } as const
 
-export type SignoffMode = 'direct' | 'delegate' | 'delegated'
+export type SignoffMode = 'direct' | 'delegate' | 'delegated' | 'accept'
 
 export const MAX_DELEGATION_DAYS = 31
 export const MAX_THUMBNAIL_BYTES = 256 * 1024
 export const DELEGATION_TYPE = 'CawgDelegationCredential'
 export const DELEGATION_CONTEXT = 'https://cawg.io/delegation/v1'
+/** Defines `statusListIssuer`. */
+export const STATUS_CONTEXT = 'https://cawg.io/delegation/status/v3'
+export const DELEGATION_CONTEXTS = ['https://www.w3.org/ns/credentials/v2', DELEGATION_CONTEXT, STATUS_CONTEXT]
 export const DELEGATION_LABEL = 'cawg.delegation'
 export const CONSENT_LABEL = 'cawg.consent'
 export const REGISTRY_LABEL = 'cawg.registry'
@@ -60,10 +68,10 @@ export type Json = Record<string, unknown>
 
 export interface AssetInfo {
   format: string
+  /** base64url(SHA-256) of the original upload. */
   sha256: string
-  thumbnail?: string
+  thumbnail: string
   active_manifest?: string
-  title?: string
 }
 
 /** What a delegation allows: one domain and production, a set of uses. */
@@ -73,14 +81,14 @@ export interface Scope {
   uses: string[]
 }
 
-/** `delegate`: what to grant. `delegated`: what the agent must hold. */
+/** `delegate`: what to grant. `accept`, `delegated`: what the agent must hold, and whose. */
 export interface DelegationRequest {
   agent: string
   principal?: string
   scope: Scope
   valid_from: string
   valid_until: string
-  status: { statusListCredential: string; statusListIndex: string }
+  status: StatusEntry
 }
 
 export interface AnnouncedAssertion {
@@ -96,8 +104,8 @@ export interface SignoffRequest {
   id: string
   /** `pthid`: the invitation the request belongs to. */
   parentThreadId?: string
-  /** `expires_time`, in ms since the epoch. */
-  expiresAt?: number
+  /** `expires_time`, in ms since the epoch: nothing in the exchange may outlast it. */
+  expiresAt: number
   mode: string
   purpose: string
   requesterDid: string
@@ -109,11 +117,16 @@ export interface SignoffRequest {
   /** `#consent` when a consent credential is attached. */
   consentRef?: string
   delegationRequest?: DelegationRequest
+  /** `base64` is standard base64, for a `data:` URL. */
   thumbnail?: { mediaType: string; base64: string }
   consent?: Json
   agreement?: { salt: string; agreement: unknown }
-  /** `delegated`: the delegation credential the agent signs under. */
+  /** `direct`: the key that must answer. */
+  signerKey?: string
+  /** `delegated`: the delegation credential the agent signs under. `accept`: the one it is asked to countersign. */
   delegation?: Json
+  /** `accept`: the principal's certificate chain, DER, leaf first. */
+  principalChain?: Uint8Array[]
 }
 
 /** The URLs of a `cawg.registry` assertion's registries: what a wallet shows for it. Throws if it isn't one. */

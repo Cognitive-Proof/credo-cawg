@@ -107,9 +107,8 @@ export function decodeJsonCbor(bytes: Uint8Array): unknown {
   return value
 }
 
-/** Checks one checked assertion: `payload` hashes to the reference to `label` in the signer_payload, is that
- *  assertion, and says `content`. Throws with the reason otherwise. */
-export function checkAssertion(info: SignerPayloadInfo, label: string, content: unknown, payload?: Uint8Array) {
+/** Checks that `payload` hashes to the one reference to `label` in the signer_payload. Throws otherwise. */
+export function checkReference(info: SignerPayloadInfo, label: string, payload?: Uint8Array): asserts payload {
   if (!payload) throw new Error(`the bytes of ${label} are missing`)
   const reference = info.references.filter((r) => r.label === label)
   if (reference.length !== 1) throw new Error(`${label} is not referenced once`)
@@ -118,6 +117,12 @@ export function checkAssertion(info: SignerPayloadInfo, label: string, content: 
   if (!hash || !sameCbor(Hasher.hash(payload, HASHES[alg as keyof typeof HASHES]), hash)) {
     throw new Error(`the bytes of ${label} are not what is being signed`)
   }
+}
+
+/** Checks one checked assertion: `payload` hashes to the reference to `label` in the signer_payload, is that
+ *  assertion, and says `content`. Throws with the reason otherwise. */
+export function checkAssertion(info: SignerPayloadInfo, label: string, content: unknown, payload?: Uint8Array) {
+  checkReference(info, label, payload)
   const assertion = readCborAssertion(payload)
   if (assertion.label !== label) throw new Error(`the bytes sent for ${label} are ${assertion.label}`)
   if (!sameCbor(decodeJsonCbor(assertion.cbor), content)) throw new Error(`${label} does not say what the request said`)

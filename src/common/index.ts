@@ -1,0 +1,6 @@
+export * from './didWeb.js'
+export * from './jcs.js'
+export * from './messages.js'
+export * from './proof.js'
+export * from './trust.js'
+export type { ProofResult } from './dataIntegrity.js'
