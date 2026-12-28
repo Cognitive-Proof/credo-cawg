@@ -1,15 +1,8 @@
 // Whole `direct` exchanges between this package's requester and its wallet: two Credo agents over a WebSocket.
-import { Agent, DidKey, DidsModule, Kms, KeyDidResolver, PeerDidResolver, type X509Certificate, X509KeyUsage } from '@credo-ts/core'
-import { DidCommModule, DidCommV2EnvelopeService, type DidCommV2PlaintextMessage, DidCommWsOutboundTransport } from '@credo-ts/didcomm'
-import {
-  agentDependencies,
-  DidCommWsInboundTransport,
-  NodeInMemoryKeyManagementStorage,
-  NodeKeyManagementService,
-} from '@credo-ts/node'
+import type { Agent, X509Certificate } from '@credo-ts/core'
+import { DidCommV2EnvelopeService, type DidCommV2PlaintextMessage } from '@credo-ts/didcomm'
 import { encode } from 'cbor-x'
 import { generateKeyPairSync, sign as nodeSign, verify as nodeVerify } from 'node:crypto'
-import type { AddressInfo } from 'node:net'
 import { WebSocketServer } from 'ws'
 
 import {
@@ -17,42 +10,45 @@ import {
   CawgSignoffModule,
   CawgSignoffRequester,
   CawgSignoffRequesterModule,
-  certificateFingerprint,
   checkSignerChain,
   jcs,
   proofStatement,
-  saveCawgCertificate,
   SignoffDeclined,
   SignoffProblem,
   type SignoffRequesterOptions,
   SignoffWalletProblem,
+  type StatusDecision,
+  type TrustOverrides,
 } from '../../src/index.js'
+import { ed25519, makeAgent, makeCa } from '../agents.js'
 import { assertionPayload, identityToSign, sha256 } from '../jumbf.js'
-import { MemoryStorageModule } from '../memory.js'
 
 const REGISTRY = 'cawg.registry'
 const content = { registries: [{ url: 'https://film-registry.example/f/arqwmiAVdD' }] }
 const email = 'participant@example.com'
 
-const modules = (server?: WebSocketServer) => ({
-  storage: new MemoryStorageModule(),
-  kms: new Kms.KeyManagementModule({ backends: [new NodeKeyManagementService(new NodeInMemoryKeyManagementStorage())] }),
-  dids: new DidsModule({ resolvers: [new PeerDidResolver(), new KeyDidResolver()] }),
-  didcomm: new DidCommModule({
-    endpoints: server ? [`ws://localhost:${(server.address() as AddressInfo).port}`] : [],
-    didcommVersions: ['v2'],
-    transports: {
-      inbound: server ? [new DidCommWsInboundTransport({ server })] : [],
-      outbound: [new DidCommWsOutboundTransport()],
-    },
-    connections: { autoAcceptConnections: true, autoCreateConnectionOnFirstMessage: true },
-    credentials: false,
-    proofs: false,
-    mediator: false,
-    mediationRecipient: false,
+const REQUESTER = 'did:web:film-registry.example'
+const requesterKeys = generateKeyPairSync('ed25519')
+const requesterKey = {
+  kid: `${REQUESTER}#key-1`,
+  sign: async (data: Uint8Array) => new Uint8Array(nodeSign(null, data, requesterKeys.privateKey)),
+}
+/** What the test certificates' CRLs would say, if they had any. */
+let certificateStatus: StatusDecision = 'active'
+const trust: TrustOverrides = {
+  resolveDid: async (did) => ({
+    id: did,
+    assertionMethod: [
+      {
+        id: `${did}#key-1`,
+        type: 'JsonWebKey2020',
+        controller: did,
+        publicKeyJwk: requesterKeys.publicKey.export({ format: 'jwk' }),
+      },
+    ],
   }),
-})
-const config = { allowInsecureHttpUrls: true }
+  certificateStatus: async () => certificateStatus,
+}
 
 /** The requests as they came out of their envelopes. */
 const sentRequests: DidCommV2PlaintextMessage[] = []
@@ -63,24 +59,10 @@ let root: Uint8Array
 let otherRoot: Uint8Array
 let issue: (days?: number, usage?: string) => Promise<X509Certificate>
 
-const ed25519 = async (agent: Agent) => {
-  const { publicJwk, keyId } = await agent.kms.createKey({ type: { kty: 'OKP', crv: 'Ed25519' } })
-  return { keyId, jwk: Kms.PublicJwk.fromPublicJwk({ ...publicJwk, kid: keyId } as Kms.KmsJwkPublicOkp & { kid: string }) }
-}
-const DAY = 86_400_000
-
 beforeAll(async () => {
   server = new WebSocketServer({ port: 0 })
-  requester = new Agent({
-    config,
-    dependencies: agentDependencies,
-    modules: { ...modules(server), signoff: new CawgSignoffRequesterModule() },
-  }) as unknown as Agent
-  wallet = new Agent({
-    config,
-    dependencies: agentDependencies,
-    modules: { ...modules(), signoff: new CawgSignoffModule() },
-  }) as unknown as Agent
+  requester = makeAgent({ signoff: new CawgSignoffRequesterModule({ trust }) }, server)
+  wallet = makeAgent({ signoff: new CawgSignoffModule({ trust }) })
   await requester.initialize()
   const envelopes = wallet.context.dependencyManager.resolve(DidCommV2EnvelopeService)
   const unpack = envelopes.unpack.bind(envelopes)
@@ -91,49 +73,12 @@ beforeAll(async () => {
   }
   await wallet.initialize()
 
-  const authority = await ed25519(wallet)
-  const makeRoot = (commonName: string, key: Kms.PublicJwk) =>
-    wallet.x509.createCertificate({
-      authorityKey: key,
-      issuer: { commonName },
-      validity: { notBefore: new Date(Date.now() - DAY), notAfter: new Date(Date.now() + 90 * DAY) },
-      extensions: {
-        basicConstraints: { ca: true },
-        keyUsage: { usages: [X509KeyUsage.KeyCertSign, X509KeyUsage.CrlSign] },
-        subjectKeyIdentifier: { include: true },
-      },
-    })
-  const rootCert = await makeRoot('Test CAWG Root', authority.jwk)
-  otherRoot = (await makeRoot('Another Root', (await ed25519(wallet)).jwk)).rawCertificate
+  const ca = await makeCa(wallet)
+  root = ca.root.rawCertificate
+  otherRoot = (await makeCa(wallet, 'Another Root')).root.rawCertificate
+  await ca.certify(wallet, email)
   const key = await ed25519(wallet)
-  issue = (days = 30, usage = '1.3.6.1.5.5.7.3.36') =>
-    wallet.x509.createCertificate({
-      authorityKey: authority.jwk,
-      subjectPublicKey: key.jwk,
-      issuer: { commonName: 'Test CAWG Root' },
-      subject: { commonName: 'Pat Participant' },
-      validity: { notBefore: new Date(Date.now() - 20 * DAY), notAfter: new Date(Date.now() + days * DAY) },
-      extensions: {
-        keyUsage: { usages: [X509KeyUsage.DigitalSignature] },
-        extendedKeyUsage: { usages: [usage as never] },
-        subjectAlternativeName: { name: [{ type: 'email', value: email }] },
-        authorityKeyIdentifier: { include: true },
-        subjectKeyIdentifier: { include: true },
-      },
-    })
-  const leaf = await issue()
-  root = rootCert.rawCertificate
-  await saveCawgCertificate(wallet.context, {
-    serial: leaf.data.serialNumber ?? '1',
-    chainPem: `${leaf.toString('pem')}\n${rootCert.toString('pem')}`,
-    keyId: key.keyId,
-    didKey: new DidKey(key.jwk).did,
-    email,
-    notAfter: new Date(Date.now() + 30 * DAY).toISOString(),
-    method: 'enrollment',
-    rootFingerprint: certificateFingerprint(root),
-    issuedAt: new Date().toISOString(),
-  })
+  issue = (days = 30, usage = '1.3.6.1.5.5.7.3.36') => ca.issue(key.jwk, email, { days, usages: [usage] })
 })
 
 afterAll(async () => {
@@ -147,8 +92,9 @@ const ask = (extra: Partial<SignoffRequesterOptions> = {}) =>
     goal: 'Sign a video',
     domain: 'https://film-registry.example/sign-off',
     purpose: 'Sign clip.mp4',
-    requesterDid: 'did:web:film-registry.example',
-    asset: { format: 'video/mp4', sha256: 'abc', title: 'clip.mp4' },
+    requesterDid: REQUESTER,
+    requesterKey,
+    asset: { format: 'video/mp4', sha256: Buffer.alloc(32, 9).toString('base64url') },
     thumbnail: new Uint8Array([0xff, 0xd8, 0xff]),
     assertions: [
       { label: 'c2pa.actions.v2', summary: 'Opened' },
@@ -189,7 +135,7 @@ const startWallet = (exchange: CawgSignoffRequester) =>
   CawgSignoff.start(wallet.context, { invitationUrl: exchange.invitationUrl })
 
 describe('checkSignerChain', () => {
-  const check = (...chain: Uint8Array[]) => checkSignerChain(requester.context, chain, [root])
+  const check = (...chain: Uint8Array[]) => checkSignerChain(requester.context, chain, [root], { certificateStatus: async () => 'active' })
 
   test('accepts a document-signing certificate, with or without the root', async () => {
     const leaf = (await issue()).rawCertificate
@@ -228,24 +174,50 @@ describe('a direct sign-off', () => {
   })
 
   test('carries a proof of who asks, by a key of its did:web', async () => {
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519')
-    const kid = 'did:web:film-registry.example#key-1'
-    const exchange = await ask({ requesterKey: { kid, sign: async (data) => nodeSign(null, data, privateKey) } })
+    const exchange = await ask()
     const requesting = runRequester(exchange)
     const signoff = await startWallet(exchange)
+    expect(signoff.requester).toBe('film-registry.example')
     const sent = sentRequests.at(-1)!
     const proof = sent.attachments!.at(-1)! as unknown as { id: string; data: { json: unknown; jws: string } }
     expect(proof.id).toBe('requester-proof')
     const others = { ...sent, attachments: sent.attachments!.slice(0, -1) }
-    expect(proof.data.json).toEqual(proofStatement(others, 'https://cawg.io/protocols/cawg-signoff/1.0/proof'))
-    expect(proof.data.json).toMatchObject({ message: { from: sent.from, to: sent.to }, attachments_sha256: { thumb: expect.any(String) } })
+    expect(proof.data.json).toEqual(proofStatement(others, 'https://cawg.io/protocols/cawg-signoff/1.0/proof', []))
     const [header, , signature] = proof.data.jws.split('.')
-    expect(JSON.parse(Buffer.from(header, 'base64url').toString())).toEqual({ alg: 'EdDSA', kid })
+    expect(JSON.parse(Buffer.from(header, 'base64url').toString())).toEqual({ alg: 'EdDSA', kid: requesterKey.kid })
     const input = Buffer.from(`${header}.${Buffer.from(jcs(proof.data.json)).toString('base64url')}`)
-    expect(nodeVerify(null, input, publicKey, Buffer.from(signature, 'base64url'))).toBe(true)
-    // A wallet that doesn't know the proof goes on as before
+    expect(nodeVerify(null, input, requesterKeys.publicKey, Buffer.from(signature, 'base64url'))).toBe(true)
     await expect(signoff.approve()).resolves.toMatchObject({ status: 'signed' })
     await requesting
+  })
+
+  test('is refused by the wallet when who asks is not proven', async () => {
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const sign = async (data: Uint8Array) => new Uint8Array(nodeSign(null, data, privateKey))
+    for (const kid of [requesterKey.kid, `${REQUESTER}#key-2`]) {
+      const exchange = await ask({ requesterKey: { kid, sign } })
+      const refused = expect(runRequester(exchange)).rejects.toMatchObject({ code: SignoffProblem.requesterUnverified })
+      await expect(startWallet(exchange)).rejects.toMatchObject({ code: SignoffProblem.requesterUnverified, refused: true })
+      await refused
+    }
+  })
+
+  test('is refused by the requester when the certificate was revoked, or nobody can tell', async () => {
+    for (const [status, code] of [
+      ['revoked', SignoffProblem.untrustedCert],
+      ['unknown', SignoffProblem.statusUnavailable],
+    ] as const) {
+      const exchange = await ask()
+      const requesting = expect(runRequester(exchange)).rejects.toMatchObject({ code })
+      const signoff = await startWallet(exchange)
+      certificateStatus = status
+      try {
+        await expect(signoff.approve()).rejects.toMatchObject({ code })
+        await requesting
+      } finally {
+        certificateStatus = 'active'
+      }
+    }
   })
 
   test('is not made with a key of another DID', async () => {
@@ -284,6 +256,7 @@ describe('a direct sign-off', () => {
       await send({
         type: 'https://cawg.io/protocols/cawg-signoff/1.0/sign-request',
         thid: (exchange as unknown as { requestId: string }).requestId,
+        expires_time: Math.floor(Date.now() / 1000) + 60,
         body: { alg: 'Ed25519', to_be_signed: Buffer.from(lying.toBeSigned).toString('base64url') },
         attachments: [{ id: REGISTRY, data: { base64: Buffer.from(payload).toString('base64') } }],
       })
@@ -316,20 +289,25 @@ describe('a direct sign-off', () => {
     await refused
   })
 
-  test('is refused by the requester when the consent was changed after it was signed', async () => {
+  test.each([
+    ['changed after it was signed', undefined, SignoffProblem.keyBinding],
+    ['given a field the protocol does not have', { extra: true }, SignoffProblem.payloadMismatch],
+  ])('is refused by the requester when the consent was %s', async (_, extra, code) => {
     const exchange = await ask()
     const requesting = runRequester(exchange)
-    const refused = expect(requesting).rejects.toMatchObject({ code: SignoffProblem.keyBinding })
+    const refused = expect(requesting).rejects.toMatchObject({ code })
     const signoff = await startWallet(exchange)
     const walletModule = wallet.context.dependencyManager.resolve(CawgSignoffModule)
     const send = walletModule.send.bind(walletModule)
     const spy = vi.spyOn(walletModule, 'send').mockImplementation((context, connection, message, finish) =>
       send(context, connection, message, async (addressed) => {
         const signed = finish ? await finish(addressed) : addressed
-        return { ...signed, body: { ...(signed.body as object), extra: true } }
+        if (!signed.type.endsWith('/consent')) return signed
+        if (!extra) return { ...signed, expires_time: (signed.expires_time as number) - 1 }
+        return { ...signed, body: { ...(signed.body as object), ...extra } }
       })
     )
-    await expect(signoff.approve()).rejects.toMatchObject({ code: SignoffProblem.keyBinding })
+    await expect(signoff.approve()).rejects.toMatchObject({ code })
     await refused
     spy.mockRestore()
   })

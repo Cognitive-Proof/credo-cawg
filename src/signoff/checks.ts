@@ -2,10 +2,16 @@
 // it issues for a `delegate` request. Each refusal carries the problem code the wallet reports.
 import { type AgentContext, utils } from '@credo-ts/core'
 
+import { proofsOf } from '../common/dataIntegrity.js'
+import { checkStatusAuthority } from '../common/didWeb.js'
+import { sameJson } from '../common/jcs.js'
+import { isObject, type MessageShape } from '../common/messages.js'
+import { makeTrust, type StatusEntry, type Trust } from '../common/trust.js'
+import { checkSignerChain } from './chain.js'
 import { addProof, type DidKeySigner, isEd25519DidKey, privateTermsDigest, verifyProofs } from './credentials.js'
 import {
   CONSENT_LABEL,
-  DELEGATION_CONTEXT,
+  DELEGATION_CONTEXTS,
   DELEGATION_EVIDENCE,
   DELEGATION_LABEL,
   DELEGATION_TYPE,
@@ -17,15 +23,33 @@ import {
   type Scope,
   type SignoffRequest,
   SignoffProblem,
+  STATUS_CONTEXT,
 } from './protocol.js'
+import { SignoffRefusal } from './refusal.js'
 
-export class SignoffRefusal extends Error {
-  public constructor(
-    public readonly code: string,
-    message: string
-  ) {
-    super(message)
-  }
+const COMMON_BODY = ['mode', 'purpose', 'requester_did', 'challenge', 'x509']
+const shape = (more: MessageShape): MessageShape => ({
+  ...more,
+  body: [...COMMON_BODY, ...more.body],
+  attachments: ['requester-proof', ...(more.attachments ?? [])],
+})
+const CONSENT_ATTACHMENTS = ['consent', 'agreement']
+/** What a `request` has in each mode this package takes. */
+export const REQUEST_SHAPES: Record<string, MessageShape> = {
+  direct: shape({
+    body: ['asset', 'assertions'],
+    optionalBody: ['role', 'consent', 'signer_key'],
+    attachments: ['thumb'],
+    optionalAttachments: CONSENT_ATTACHMENTS,
+  }),
+  delegated: shape({
+    body: ['asset', 'assertions', 'delegation'],
+    optionalBody: ['role', 'consent'],
+    attachments: ['thumb', 'delegation'],
+    optionalAttachments: CONSENT_ATTACHMENTS,
+  }),
+  delegate: shape({ body: ['delegation'] }),
+  accept: shape({ body: ['delegation'], attachments: ['delegation', 'principal_x5c'] }),
 }
 
 /** Who the wallet is: its certified key, its certificate's email(s) and the root its chain leads to. */
@@ -34,6 +58,8 @@ export interface SignoffIdentity {
   emails: string[]
   /** base64url(SHA-256(DER)) of the root. */
   rootFingerprint: string
+  /** Every root this wallet trusts, for the certificates of others. Default: its own. */
+  trustedRoots?: string[]
 }
 
 const subjectOf = (vc: Json) => (vc.credentialSubject ?? {}) as Json
@@ -69,24 +95,14 @@ export async function checkRequest(
   agentContext: AgentContext,
   request: SignoffRequest,
   self: SignoffIdentity,
-  options: { invitationId?: string; now?: number } = {}
+  options: { invitationId?: string; now?: number; trust?: Trust } = {}
 ) {
   const now = options.now ?? Date.now()
-  switch (request.mode) {
-    case 'direct':
-      if (!request.asset) throw new SignoffRefusal(SignoffProblem.payloadMismatch, 'a direct request needs an asset')
-      break
-    case 'delegate':
-      checkDelegate(request, now)
-      break
-    case 'delegated':
-      if (!request.asset) throw new SignoffRefusal(SignoffProblem.payloadMismatch, 'a delegated request needs an asset')
-      await checkDelegated(agentContext, request, self, now)
-      break
-    default:
-      throw new SignoffRefusal(SignoffProblem.unsupportedMode, `mode \`${request.mode}\` is not supported`)
+  const trust = options.trust ?? makeTrust(agentContext)
+  if (!Object.hasOwn(REQUEST_SHAPES, request.mode)) {
+    throw new SignoffRefusal(SignoffProblem.unsupportedMode, `mode \`${request.mode}\` is not supported`)
   }
-  if (request.expiresAt !== undefined && request.expiresAt < now) {
+  if (request.expiresAt <= now) {
     throw new SignoffRefusal(SignoffProblem.expired, 'the request has expired')
   }
   if (options.invitationId && request.parentThreadId !== options.invitationId) {
@@ -108,14 +124,67 @@ export async function checkRequest(
       throw new SignoffRefusal(SignoffProblem.payloadMismatch, (error as Error).message)
     }
   }
-  if (!request.challenge) throw new SignoffRefusal(SignoffProblem.invalidChallenge, 'the request has no challenge')
+  if (!/^[\w-]{42}[AEIMQUYcgkosw048]$/.test(request.challenge)) {
+    throw new SignoffRefusal(SignoffProblem.invalidChallenge, 'the request’s challenge is not 32 bytes')
+  }
+  if (request.signerKey && request.signerKey !== self.didKey) {
+    throw new SignoffRefusal(SignoffProblem.untrustedCert, 'the request asks for another key than this wallet’s')
+  }
+  if (request.mode === 'direct' || request.mode === 'delegated') checkAsset(request)
   if (request.thumbnail && base64Bytes(request.thumbnail.base64) > MAX_THUMBNAIL_BYTES) {
     throw new SignoffRefusal(SignoffProblem.tooLarge, 'the thumbnail is larger than 256 KB')
   }
   if (Boolean(request.consentRef) !== Boolean(request.consent)) {
     throw new SignoffRefusal(SignoffProblem.consentTampered, '`consent` and the consent attachment must come together')
   }
-  if (request.consent) await checkConsent(agentContext, request, self)
+  switch (request.mode) {
+    case 'delegate':
+      checkDelegate(request, now)
+      await checkAuthority(trust, request.requesterDid, request.delegationRequest!.status)
+      break
+    case 'accept':
+      await checkAccept(agentContext, request, self, trust, now)
+      break
+    case 'delegated':
+      await checkDelegated(agentContext, request, self, trust, now)
+      break
+  }
+  if (request.consent) await checkConsent(agentContext, request, self, trust)
+}
+
+const SHA256 = /^[\w-]{42}[AEIMQUYcgkosw048]$/
+
+function checkAsset(request: SignoffRequest) {
+  const malformed = (reason: string) => new SignoffRefusal(SignoffProblem.payloadMismatch, reason)
+  const { asset } = request
+  if (!isObject(asset)) throw malformed(`a ${request.mode} request needs an asset`)
+  const extra = Object.keys(asset).find((k) => !['format', 'sha256', 'thumbnail', 'active_manifest'].includes(k))
+  if (extra) throw malformed(`the asset has an unexpected field \`${extra}\``)
+  if (typeof asset.format !== 'string' || !SHA256.test(String(asset.sha256)) || asset.thumbnail !== '#thumb') {
+    throw malformed('the asset needs a format, a SHA-256 and a thumbnail')
+  }
+  if (!request.thumbnail) throw malformed('the thumbnail is missing')
+  if (request.assertions.some((a) => typeof a?.label !== 'string' || typeof a.summary !== 'string')) {
+    throw malformed('an announced assertion needs a label and a summary')
+  }
+}
+
+/** Who may say that a credential is revoked must be settled before the wallet signs it. */
+async function checkAuthority(trust: Trust, requesterDid: string, entry: StatusEntry) {
+  try {
+    await checkStatusAuthority(trust.resolveDid, requesterDid, entry.statusListIssuer)
+  } catch (error) {
+    throw new SignoffRefusal(SignoffProblem.statusUnavailable, (error as Error).message)
+  }
+}
+
+/** Requires current evidence that a credential is not revoked. */
+export async function requireActive(trust: Trust, entry: StatusEntry, what = 'delegation') {
+  const decision = await trust.credentialStatus(entry)
+  if (decision === 'revoked') throw new SignoffRefusal(SignoffProblem.delegationRevoked, `the ${what} was revoked`)
+  if (decision !== 'active') {
+    throw new SignoffRefusal(SignoffProblem.statusUnavailable, `the status of the ${what} is unavailable`)
+  }
 }
 
 /** `delegate`: a sane scope, a window of at most 31 days that hasn't ended, an Ed25519 agent did:key, a status
@@ -125,7 +194,7 @@ export function checkDelegate(request: SignoffRequest, now = Date.now()) {
   const d = request.delegationRequest
   if (!d) throw invalid('a delegate request needs `delegation`')
   if (request.asset || request.consentRef || request.consent)
-    throw invalid('a delegate request carries no asset or consent')
+    throw invalid(`a request to ${request.mode} carries no asset or consent`)
   const { domain, production, uses } = d.scope ?? ({} as Scope)
   if (!['identity', 'asset'].includes(domain)) throw invalid('the domain must be `identity` or `asset`')
   if (
@@ -150,26 +219,46 @@ export function checkDelegate(request: SignoffRequest, now = Date.now()) {
   if (until <= from || until - from > MAX_DELEGATION_DAYS * 86_400_000) {
     throw invalid(`the window must be at most ${MAX_DELEGATION_DAYS} days`)
   }
-  if (until < now) throw invalid('the window has already ended')
+  if (until <= now) throw invalid('the window has already ended')
   if (!isEd25519DidKey(d.agent ?? '')) throw invalid('the agent must be an Ed25519 did:key')
-  const status = d.status ?? ({} as { statusListCredential?: string; statusListIndex?: string })
-  if (!/^https?:\/\//.test(status.statusListCredential ?? '') || !/^\d+$/.test(status.statusListIndex ?? '')) {
-    throw invalid('the status entry needs a list URL and a numeric index')
-  }
+  if (d.principal !== undefined) throw invalid('a delegate request names no principal: the wallet does')
+  checkStatusEntry(d.status, invalid)
 }
 
-/** `delegated` (the wallet is the agent): the relayed credential is to this agent, from the principal named, with no
- *  onward delegation, signed by its issuer (and at most by this agent), valid now, and covers the use asked for. */
-export async function checkDelegated(
+function checkStatusEntry(status: StatusEntry | undefined, invalid: (reason: string) => SignoffRefusal) {
+  const { statusListCredential, statusListIndex, statusListIssuer, ...extra } = status ?? ({} as StatusEntry)
+  if (!/^https:\/\//.test(String(statusListCredential)) || !/^\d+$/.test(String(statusListIndex))) {
+    throw invalid('the status entry needs an https list URL and a numeric index')
+  }
+  if (!/^did:web:[^:#/? ]+(:[^:#/? ]+)+$/.test(String(statusListIssuer))) {
+    throw invalid('the status entry needs a `statusListIssuer`: a did:web with a path')
+  }
+  if (Object.keys(extra).length) throw invalid('the status entry has unexpected fields')
+}
+
+/** The `credentialStatus` of a credential for a status entry. */
+export const credentialStatusOf = (entry: StatusEntry): Json => ({
+  id: `${entry.statusListCredential}#${entry.statusListIndex}`,
+  type: 'BitstringStatusListEntry',
+  statusPurpose: 'revocation',
+  statusListCredential: entry.statusListCredential,
+  statusListIssuer: entry.statusListIssuer,
+  statusListIndex: entry.statusListIndex,
+})
+
+/** What `accept` and `delegated` have in common: the credential is a delegation to this agent, from the principal named,
+ *  with the window and status entry of the request, no onward delegation, and valid proofs by its issuer and, when `countersigned`,
+ *  then by this agent. */
+async function checkHeldDelegation(
   agentContext: AgentContext,
   request: SignoffRequest,
   self: SignoffIdentity,
-  now = Date.now()
+  countersigned: boolean
 ) {
   const invalid = (reason: string) => new SignoffRefusal(SignoffProblem.delegationInvalid, reason)
   const d = request.delegationRequest
   const vc = request.delegation
-  if (!d) throw invalid('a delegated request needs `delegation`')
+  if (!d) throw invalid(`a request to ${request.mode} needs \`delegation\``)
   if (!vc) throw invalid('no delegation credential is attached')
   const subject = subjectOf(vc)
   if (subject.id !== self.didKey || d.agent !== self.didKey) {
@@ -177,35 +266,100 @@ export async function checkDelegated(
   }
   if (!d.principal || d.principal !== subject.principal) throw invalid('the delegation is from another principal')
   const types = Array.isArray(vc.type) ? vc.type : []
-  if (!types.includes(DELEGATION_TYPE)) throw invalid('not a CAWG delegation credential')
-  if (subject.onwardDelegation !== false) throw invalid('the delegation allows onward delegation')
-  const issuer = String(vc.issuer ?? '')
-  const proofs = await verifyProofs(agentContext, vc)
-  const signers = proofs.map((p) => p.signer)
-  const byIssuer =
-    signers.length >= 1 &&
-    signers[0] === issuer &&
-    (signers.length === 1 || (signers.length === 2 && signers[1] === self.didKey))
-  if (!byIssuer || !proofs.every((p) => p.valid)) {
-    throw invalid('the delegation must be signed by its issuer (and at most by this agent)')
+  if (!types.includes(DELEGATION_TYPE) || !sameJson(vc['@context'], DELEGATION_CONTEXTS)) {
+    throw invalid('not a CAWG delegation credential of this draft')
   }
-  const from = Date.parse(String(vc.validFrom ?? ''))
-  const until = Date.parse(String(vc.validUntil ?? ''))
-  if (!(from <= now) || !(until >= now)) throw invalid('the delegation is not valid now')
-  const held = subject.scope as Scope | undefined
-  if (!held || !d.scope || !scopeCovers(held, d.scope)) {
+  if (typeof vc.id !== 'string' || !/^urn:uuid:[0-9a-f-]{36}$/i.test(vc.id)) throw invalid('the delegation has no id')
+  if (subject.onwardDelegation !== false) throw invalid('the delegation allows onward delegation')
+  checkStatusEntry(d.status, invalid)
+  if (vc.validFrom !== d.valid_from || vc.validUntil !== d.valid_until) {
+    throw invalid('the delegation is not for the window in the request')
+  }
+  if (!sameJson(vc.credentialStatus, credentialStatusOf(d.status))) {
+    throw invalid('the delegation does not have the status entry in the request')
+  }
+  const proofs = await verifyProofs(agentContext, vc)
+  const signers = [String(vc.issuer ?? ''), ...(countersigned ? [self.didKey] : [])]
+  if (proofs.length !== signers.length || !proofs.every((p, n) => p.valid && p.signer === signers[n])) {
+    throw invalid(
+      countersigned
+        ? 'the delegation must be signed by its issuer, then by this agent'
+        : 'the delegation must be signed by its issuer, and by nobody else'
+    )
+  }
+  return { d, vc, subject, held: subject.scope as Scope | undefined, invalid }
+}
+
+/** `accept` (the wallet is asked to be the agent): the principal's delegation to this agent is exactly what the request
+ *  says, and its issuer is the holder of a good certificate for the principal's email. */
+export async function checkAccept(
+  agentContext: AgentContext,
+  request: SignoffRequest,
+  self: SignoffIdentity,
+  trust: Trust,
+  now = Date.now()
+) {
+  const { principal, ...asked } = request.delegationRequest ?? ({} as Partial<NonNullable<SignoffRequest['delegationRequest']>>)
+  checkDelegate({ ...request, delegationRequest: request.delegationRequest && (asked as typeof request.delegationRequest) }, now)
+  const { d, vc, held, invalid } = await checkHeldDelegation(agentContext, request, self, false)
+  if (!sameJson(held, d.scope)) throw invalid('the delegation’s scope is not the one in the request')
+  const signer = await checkSignerChain(
+    agentContext,
+    request.principalChain ?? [],
+    (root) => (self.trustedRoots ?? [self.rootFingerprint]).includes(root),
+    trust
+  )
+  if (signer.didKey !== vc.issuer) throw invalid('the delegation is not signed with the principal’s certificate')
+  if (signer.emails.length !== 1 || mailto(signer.emails[0]).toLowerCase() !== String(principal).toLowerCase()) {
+    throw invalid('the principal’s certificate is for another email')
+  }
+  await checkAuthority(trust, request.requesterDid, d.status)
+  await requireActive(trust, d.status)
+}
+
+/** `delegated` (the wallet is the agent): the relayed credential is a delegation this agent accepted, from the principal
+ *  named, valid now, not revoked, and covers the use asked for. */
+export async function checkDelegated(
+  agentContext: AgentContext,
+  request: SignoffRequest,
+  self: SignoffIdentity,
+  trust: Trust,
+  now = Date.now()
+) {
+  const { d, vc, held, invalid } = await checkHeldDelegation(agentContext, request, self, true)
+  checkWindow(vc, now)
+  if (!held || !d.scope || !Array.isArray(d.scope.uses) || !d.scope.uses.length || !scopeCovers(held, d.scope)) {
     throw new SignoffRefusal(
       SignoffProblem.outOfScope,
       `the delegation covers ${held?.production} for ${held?.uses?.join(', ')}, not ${d.scope?.production} for ${d.scope?.uses?.join(', ')}`
     )
   }
   if (!request.assertions.some((a) => a.label === DELEGATION_LABEL)) throw invalid('`cawg.delegation` is not announced')
+  await checkAuthority(trust, request.requesterDid, d.status)
+  await requireActive(trust, d.status)
+}
+
+/** A delegation is valid now, and for at most 31 days. */
+export function checkWindow(vc: Json, now = Date.now()) {
+  const from = Date.parse(String(vc.validFrom ?? ''))
+  const until = Date.parse(String(vc.validUntil ?? ''))
+  if (!(from <= now) || !(until > now)) {
+    throw new SignoffRefusal(SignoffProblem.delegationInvalid, 'the delegation is not valid now')
+  }
+  if (until - from > MAX_DELEGATION_DAYS * 86_400_000) {
+    throw new SignoffRefusal(SignoffProblem.delegationInvalid, `the delegation is for more than ${MAX_DELEGATION_DAYS} days`)
+  }
 }
 
 /** The consent credential: a valid issuer proof; `direct`: its subject is `mailto:` this wallet's email; `delegated`:
  *  its subject is the principal, its evidence a delegation to this agent, and its uses within that delegation;
  *  `cawg.consent` is announced; the private agreement matches the digest. */
-export async function checkConsent(agentContext: AgentContext, request: SignoffRequest, self: SignoffIdentity) {
+export async function checkConsent(
+  agentContext: AgentContext,
+  request: SignoffRequest,
+  self: SignoffIdentity,
+  trust: Trust
+) {
   const tampered = (reason: string) => new SignoffRefusal(SignoffProblem.consentTampered, reason)
   const credential = request.consent as Json
   const issuer = String(credential.issuer ?? '')
@@ -226,6 +380,7 @@ export async function checkConsent(agentContext: AgentContext, request: SignoffR
     const held = evidence.find((e) => e.type === DELEGATION_EVIDENCE)?.delegationCredential as Json | undefined
     if (!held) throw tampered('the consent does not carry the delegation as evidence')
     if (subjectOf(held).id !== self.didKey) throw tampered("the consent's evidence is not a delegation to this agent")
+    if (!sameJson(held, request.delegation)) throw tampered("the consent's evidence is not the delegation in the request")
     const granted = ((subjectOf(held).scope ?? {}) as Scope).uses ?? []
     const uses = consentUses(credential)
     if (!uses.length || !uses.every((u) => granted.includes(u))) {
@@ -243,10 +398,39 @@ export async function checkConsent(agentContext: AgentContext, request: SignoffR
   if (!request.assertions.some((a) => a.label === CONSENT_LABEL)) {
     throw tampered('consent is attached but `cawg.consent` is not announced')
   }
-  if (request.agreement) {
-    const digest = privateTermsDigest(request.agreement.salt, request.agreement.agreement)
-    const claimed = (subjectOf(credential).privateTermsDigest as Json | undefined)?.digest
-    if (claimed !== digest) throw tampered("the private agreement does not match the credential's privateTermsDigest")
+  const terms = subjectOf(credential).privateTermsDigest as Json | undefined
+  if (Boolean(terms) !== Boolean(request.agreement)) {
+    throw tampered('the private agreement and the credential’s privateTermsDigest must come together')
+  }
+  if (terms && request.agreement) {
+    let digest: string
+    try {
+      digest = privateTermsDigest(request.agreement.salt, request.agreement.agreement)
+    } catch (error) {
+      throw tampered((error as Error).message)
+    }
+    if (terms.alg !== 'sha256' || terms.digest !== digest) {
+      throw tampered("the private agreement does not match the credential's privateTermsDigest")
+    }
+  }
+  if (credential.credentialStatus !== undefined) {
+    const status = credential.credentialStatus as Json
+    const contexts = Array.isArray(credential['@context']) ? credential['@context'] : []
+    if (!isObject(status) || status.statusPurpose !== 'revocation' || !contexts.includes(STATUS_CONTEXT)) {
+      throw tampered('the consent’s status entry is not one this wallet reads')
+    }
+    const entry = {
+      statusListCredential: status.statusListCredential,
+      statusListIndex: status.statusListIndex,
+      statusListIssuer: status.statusListIssuer,
+    } as StatusEntry
+    checkStatusEntry(entry, tampered)
+    await checkAuthority(trust, request.requesterDid, entry)
+    const decision = await trust.credentialStatus(entry)
+    if (decision === 'revoked') throw tampered('the consent was revoked')
+    if (decision !== 'active') {
+      throw new SignoffRefusal(SignoffProblem.statusUnavailable, 'the status of the consent is unavailable')
+    }
   }
 }
 
@@ -256,30 +440,30 @@ export async function issueDelegation(request: SignoffRequest, signer: DidKeySig
   const d = request.delegationRequest
   if (!d) throw new SignoffRefusal(SignoffProblem.delegationInvalid, 'a delegate request needs `delegation`')
   const credential: Json = {
-    '@context': ['https://www.w3.org/ns/credentials/v2', DELEGATION_CONTEXT],
+    '@context': DELEGATION_CONTEXTS,
     type: ['VerifiableCredential', DELEGATION_TYPE],
     id: `urn:uuid:${utils.uuid()}`,
     issuer: signer.didKey,
     validFrom: d.valid_from,
     validUntil: d.valid_until,
     credentialSubject: { id: d.agent, principal: mailto(email), scope: d.scope, onwardDelegation: false },
-    credentialStatus: {
-      id: `${d.status.statusListCredential}#${d.status.statusListIndex}`,
-      type: 'BitstringStatusListEntry',
-      statusPurpose: 'revocation',
-      statusListCredential: d.status.statusListCredential,
-      statusListIndex: d.status.statusListIndex,
-    },
+    credentialStatus: credentialStatusOf(d.status),
     evidence: [{ type: 'CawgSignoffRequest', request: request.id, challenge: request.challenge }],
   }
   return addProof(credential, signer)
 }
 
-/** The countersigned delegation in a `granted` ack: the wallet's proof first, at most two proofs, all valid. */
-export async function checkGrantedDelegation(agentContext: AgentContext, credential: Json, didKey: string) {
-  const proofs = await verifyProofs(agentContext, credential)
-  if (!proofs.length || proofs[0].signer !== didKey)
-    throw new Error('the delegation does not carry this wallet’s proof first')
-  if (proofs.length > 2) throw new Error(`the delegation carries ${proofs.length} proofs, not at most two`)
-  if (!proofs.every((p) => p.valid)) throw new Error('a proof on the delegation does not verify')
+/** The countersigned delegation in a `granted` ack: the credential this wallet issued, unchanged, with one valid proof
+ *  by the agent added. */
+export async function checkGrantedDelegation(agentContext: AgentContext, credential: Json, issued: Json) {
+  const [proofs, mine] = [proofsOf(credential), proofsOf(issued)]
+  if (!sameJson({ ...credential, proof: proofs.slice(0, mine.length) }, { ...issued, proof: mine })) {
+    throw new Error('the delegation is not the one this wallet signed')
+  }
+  if (proofs.length !== mine.length + 1) throw new Error('the delegation does not carry one proof by the agent')
+  const results = await verifyProofs(agentContext, credential)
+  if (!results.every((p) => p.valid)) throw new Error('a proof on the delegation does not verify')
+  if (results[results.length - 1].signer !== subjectOf(credential).id) {
+    throw new Error('the delegation is not countersigned by its agent')
+  }
 }

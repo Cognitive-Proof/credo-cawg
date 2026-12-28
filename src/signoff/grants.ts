@@ -2,6 +2,7 @@
 // revocations from did-com-o-tron, and the wallet's own `revoke`, work after the app restarts.
 import { type AgentContext, GenericRecordsApi } from '@credo-ts/core'
 
+import type { StatusDecision } from '../common/trust.js'
 import type { Json, Scope } from './protocol.js'
 
 export const SIGNOFF_GRANT_RECORD_TYPE = 'cawg-signoff-grant'
@@ -19,6 +20,8 @@ export interface GrantNotice {
 export interface SignoffGrant {
   /** The delegation credential's id. */
   grantId: string
+  /** The `delegate` request the grant answers. Grants from before draft revision 3 have none. */
+  requestId?: string
   /** The connection to the requester the grant was made on. */
   connectionId: string
   requesterDid: string
@@ -26,16 +29,21 @@ export interface SignoffGrant {
   scope: Scope
   validFrom: string
   validUntil: string
-  /** The countersigned credential from the requester's `ack`. */
+  /** The credential: the countersigned one from the requester's `ack`, or while `pending` the wallet's own. */
   credential: Json
   /** The certified key that issued it. */
   keyId: string
   didKey: string
-  status: 'active' | 'revoked'
+  /** `pending`: sent, but the agent has not accepted it yet, so it authorizes nothing. `failed`: it never will. */
+  status: 'pending' | 'active' | 'revoked' | 'failed'
+  /** `pending`: when the exchange ends without an answer (ISO 8601). */
+  pendingUntil?: string
   /** Who revoked it, and why. */
   revokedBy?: 'wallet' | 'requester'
   revokedReason?: string
   revokedAt?: string
+  /** `revokedBy: 'requester'`: what the status list said when the wallet was told. */
+  revokedStatus?: StatusDecision
   notices: GrantNotice[]
   grantedAt: string
 }

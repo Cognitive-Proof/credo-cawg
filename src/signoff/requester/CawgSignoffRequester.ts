@@ -1,4 +1,4 @@
-// The requester's side of one CAWG Sign-off 1.0 exchange in `direct` mode: a service asks a person to sign off on an
+// The requester's side of one CAWG Sign-off 1.0 exchange (draft revision 3) in `direct` mode: a service asks a person to sign off on an
 // asset it is about to sign. In order: `create` makes the invitation; `connected` waits for a wallet; `consent` sends
 // the request and checks who approved; `sign` gets the signature over the identity assertion (from a C2PA library's
 // callback); `ack` or `fail` ends it. Building the manifest and validating the signed asset are the service's.
@@ -6,9 +6,11 @@ import { type AgentContext, Kms, TypedArrayEncoder } from '@credo-ts/core'
 import { DidCommOutOfBandApi, type DidCommV2PlaintextMessage } from '@credo-ts/didcomm'
 
 import { certificateFingerprint } from '../../cert-enroll/certificates.js'
-import { attachStatement, PROBLEM_REPORT_TYPE, type ProofSigner, proofStatement } from '../../cert-enroll/protocol.js'
+import { PROBLEM_REPORT_TYPE } from '../../cert-enroll/protocol.js'
+import { attachmentBase64, MessageError, type MessageShape, type ReceivedMessage } from '../../common/messages.js'
+import { attachProof, didKeyMethod, type ProofSigner, verifyProof } from '../../common/proof.js'
+import { checkSignerChain, type SignoffSigner } from '../chain.js'
 import { CHECKED_ASSERTION_MEDIA_TYPE, checkAssertion } from '../checkedAssertions.js'
-import { SignoffRefusal } from '../checks.js'
 import { sha256, verifyEd25519 } from '../credentials.js'
 import {
   type AnnouncedAssertion,
@@ -21,14 +23,18 @@ import {
   SIGNOFF_TYPES,
   SignoffProblem,
 } from '../protocol.js'
+import { SignoffRefusal } from '../refusal.js'
 import { decodeSigStructure } from '../sigStructure.js'
 import { CawgSignoffRequesterModule, type SignoffChannel, type SignoffOutgoing } from './CawgSignoffRequesterModule.js'
-import { checkSignerChain, type SignoffSigner, verifySignoffProof } from './signer.js'
 
 /** How long a wallet has to connect and its person to approve. */
 export const SIGNOFF_APPROVAL_MS = 10 * 60_000
 /** How long the wallet has to answer a `sign-request`: the person has approved already. */
 export const SIGNOFF_SIGNATURE_MS = 2 * 60_000
+/** What the request allows after approval, to sign the asset and tell the wallet. */
+const SIGNING_MS = 10 * 60_000
+/** The longest a request may be valid. */
+const MAX_REQUEST_MS = 24 * 60 * 60_000
 
 export interface SignoffRequesterOptions {
   /** The service's name, in the invitation. */
@@ -41,18 +47,18 @@ export interface SignoffRequesterOptions {
   purpose: string
   requesterDid: string
   /** An Ed25519 key that the did:web `requesterDid` lists under `assertionMethod`: `kid` is its id there. The request
-   *  is signed with it, which is how a wallet knows who asks. Without it wallets warn that this isn't proven. */
-  requesterKey?: ProofSigner
-  asset: Pick<AssetInfo, 'format' | 'sha256' | 'title' | 'active_manifest'>
+   *  is signed with it; a wallet refuses one it can't verify. */
+  requesterKey: ProofSigner
+  asset: Pick<AssetInfo, 'format' | 'sha256' | 'active_manifest'>
   /** A JPEG of at most 256 KB. */
-  thumbnail?: Uint8Array
+  thumbnail: Uint8Array
   /** What the identity assertion will reference, beside the hard binding. Those with `content` are checked by the
    *  wallet; `cawg.registry` needs it. */
   assertions: AnnouncedAssertion[]
   role: string[]
   /** The CAWG roots (DER) that the wallet's certificate may lead to. */
   acceptedRoots: Uint8Array[]
-  /** Default `SIGNOFF_APPROVAL_MS`. */
+  /** How long the person has to approve: at most 23 h 50 min. Default `SIGNOFF_APPROVAL_MS`. */
   approvalMs?: number
 }
 
@@ -105,13 +111,15 @@ export class CawgSignoffRequester {
     agentContext: AgentContext,
     options: SignoffRequesterOptions
   ): Promise<CawgSignoffRequester> {
-    if (options.thumbnail && options.thumbnail.length > MAX_THUMBNAIL_BYTES) {
+    if (options.thumbnail.length > MAX_THUMBNAIL_BYTES) {
       throw new Error('the thumbnail is larger than 256 KB')
     }
     const { requesterDid, requesterKey } = options
-    if (requesterKey && !(requesterDid.startsWith('did:web:') && requesterKey.kid.startsWith(`${requesterDid}#`))) {
+    if (!requesterDid.startsWith('did:web:') || !requesterKey.kid.startsWith(`${requesterDid}#`)) {
       throw new Error('the requester key is not a key of the did:web that asks')
     }
+    const approvalMs = options.approvalMs ?? SIGNOFF_APPROVAL_MS
+    if (approvalMs + SIGNING_MS > MAX_REQUEST_MS) throw new Error('a request can be open for a day at most')
     for (const a of options.assertions) if (a.label === REGISTRY_LABEL) registryUrls(a.content)
     const deps = agentContext.dependencyManager
     const record = await deps.resolve(DidCommOutOfBandApi).createInvitation({
@@ -131,7 +139,7 @@ export class CawgSignoffRequester {
       invitation.id,
       TypedArrayEncoder.toBase64Url(challenge),
       invitation.toUrl({ domain: options.domain }),
-      new Date(Date.now() + (options.approvalMs ?? SIGNOFF_APPROVAL_MS))
+      new Date(Date.now() + approvalMs)
     )
   }
 
@@ -149,44 +157,34 @@ export class CawgSignoffRequester {
     const request: SignoffOutgoing = {
       type: SIGNOFF_TYPES.request,
       pthid: this.invitationId,
-      expires_time: Math.floor(this.expiresAt.getTime() / 1000),
+      expires_time: this.deadline,
       body: {
         mode: 'direct',
         purpose,
         requester_did: requesterDid,
         challenge: this.challenge,
-        asset: { ...asset, ...(thumbnail ? { thumbnail: '#thumb' } : {}) },
+        asset: { ...asset, thumbnail: '#thumb' },
         assertions,
         role,
         x509: { accepted_roots: acceptedRoots.map(certificateFingerprint), alg: ['Ed25519'] },
       },
-      ...(thumbnail
-        ? {
-            attachments: [
-              { id: 'thumb', media_type: 'image/jpeg', data: { base64: TypedArrayEncoder.toBase64(thumbnail) } },
-            ],
-          }
-        : {}),
+      attachments: [{ id: 'thumb', media_type: 'image/jpeg', data: { base64: attachmentBase64(thumbnail) } }],
     }
-    this.requestId = await this.send(
-      request,
-      requesterKey &&
-        ((message) => {
-          const statement = proofStatement(message, SIGNOFF_PROOF_TYPE, [REQUESTER_PROOF_ID])
-          return attachStatement(message, requesterKey, REQUESTER_PROOF_ID, statement)
-        })
+    this.requestId = await this.send(request, (message) =>
+      attachProof(message, requesterKey, { type: SIGNOFF_PROOF_TYPE, id: REQUESTER_PROOF_ID })
     )
     const consent = await this.next(SIGNOFF_TYPES.consent, this.approvalLeft(), 'Nobody approved in time')
     this.signer = await this.checkConsent(consent)
     return this.signer
   }
 
-  private async checkConsent(message: DidCommV2PlaintextMessage): Promise<SignoffSigner> {
-    const body = (message.body ?? {}) as { challenge?: unknown; signer_key?: unknown }
+  private async checkConsent(message: ReceivedMessage): Promise<SignoffSigner> {
+    this.check(message, { body: ['challenge', 'signer_key'], attachments: ['x5c', 'proof'] })
+    const { body } = message
     if (body.challenge !== this.challenge) {
       throw new SignoffRefusal(SignoffProblem.invalidChallenge, 'the consent answers another request')
     }
-    const x5c = message.attachments?.find((a) => a.id === 'x5c')?.data.json as unknown
+    const x5c = message.json('x5c')
     if (!Array.isArray(x5c) || !x5c.every((c): c is string => typeof c === 'string')) {
       throw new SignoffRefusal(SignoffProblem.untrustedCert, 'the consent carries no certificate chain')
     }
@@ -196,14 +194,34 @@ export class CawgSignoffRequester {
     } catch {
       throw new SignoffRefusal(SignoffProblem.untrustedCert, 'the certificate chain is not base64')
     }
-    const signer = await checkSignerChain(this.agentContext, chain, this.options.acceptedRoots)
+    const signer = await this.checkChain(chain)
     if (body.signer_key !== signer.didKey) {
       throw new SignoffRefusal(SignoffProblem.keyBinding, 'the signer key is not the certificate’s')
     }
-    if (!(await verifySignoffProof(this.agentContext, message, signer.didKey))) {
+    const key = { kid: didKeyMethod(signer.didKey), x: TypedArrayEncoder.toBase64Url(signer.publicKey) }
+    const proof = { type: SIGNOFF_PROOF_TYPE, id: 'proof' }
+    if (!(await verifyProof(this.agentContext, message.plaintext, key, proof))) {
       throw new SignoffRefusal(SignoffProblem.keyBinding, 'the proof on the consent does not verify')
     }
     return signer
+  }
+
+  private checkChain(chain: Uint8Array[]) {
+    return checkSignerChain(this.agentContext, chain, this.options.acceptedRoots, this.module.trust(this.agentContext))
+  }
+
+  /** Checks the times and shape of a message from the wallet. */
+  private check(message: ReceivedMessage, shape: MessageShape) {
+    try {
+      message.checkTimes({ deadline: this.deadline })
+      message.checkShape(shape)
+    } catch (error) {
+      const expired = error instanceof MessageError && error.kind === 'expired'
+      throw new SignoffRefusal(
+        expired ? SignoffProblem.expired : SignoffProblem.payloadMismatch,
+        (error as Error).message
+      )
+    }
   }
 
   /**
@@ -216,20 +234,23 @@ export class CawgSignoffRequester {
     const info = decodeSigStructure(toBeSigned)
     const toCheck = this.options.assertions.filter((a) => a.content !== undefined)
     for (const { label, content } of toCheck) checkAssertion(info, label, content, checked[label])
+    // Building the manifest may have taken a while: the certificate must still be good
+    await this.checkChain(this.signer.chain)
     await this.send({
       type: SIGNOFF_TYPES.signRequest,
       thid: this.requestId,
-      expires_time: Math.floor((Date.now() + SIGNOFF_SIGNATURE_MS) / 1000),
+      expires_time: Math.min(Math.floor((Date.now() + SIGNOFF_SIGNATURE_MS) / 1000), this.deadline),
       body: { alg: 'Ed25519', to_be_signed: TypedArrayEncoder.toBase64Url(toBeSigned) },
       attachments: toCheck.map(({ label }) => ({
         id: label,
         media_type: CHECKED_ASSERTION_MEDIA_TYPE,
-        data: { base64: TypedArrayEncoder.toBase64(checked[label]) },
+        data: { base64: attachmentBase64(checked[label]) },
       })),
     })
     const answer = await this.next(SIGNOFF_TYPES.signature, SIGNOFF_SIGNATURE_MS, 'The wallet did not sign in time')
-    const encoded = (answer.body as { signature?: unknown } | undefined)?.signature
-    const signature = typeof encoded === 'string' ? TypedArrayEncoder.fromBase64Url(encoded) : new Uint8Array()
+    this.check(answer, { body: ['signature'] })
+    const encoded = answer.text('signature')
+    const signature = encoded ? TypedArrayEncoder.fromBase64Url(encoded) : new Uint8Array()
     if (!(await verifyEd25519(this.agentContext, this.signer.didKey, toBeSigned, signature))) {
       throw new SignoffRefusal(SignoffProblem.keyBinding, 'the signature does not verify')
     }
@@ -248,6 +269,7 @@ export class CawgSignoffRequester {
       await this.send({
         type: SIGNOFF_TYPES.ack,
         thid: this.requestId,
+        expires_time: this.deadline,
         body: {
           status: 'signed',
           manifest_label: signed.manifestLabel,
@@ -258,7 +280,7 @@ export class CawgSignoffRequester {
           {
             id: 'identity',
             media_type: 'application/cbor',
-            data: { base64: TypedArrayEncoder.toBase64(signed.identity) },
+            data: { base64: attachmentBase64(signed.identity) },
           },
         ],
       })
@@ -277,6 +299,7 @@ export class CawgSignoffRequester {
       await this.send({
         type: PROBLEM_REPORT_TYPE,
         pthid: this.requestId,
+        expires_time: Math.floor((Date.now() + SIGNING_MS) / 1000),
         body: {
           code: refusal?.code ?? (expired ? SignoffProblem.timeout : SignoffProblem.signingFailed),
           comment: refusal?.message ?? (expired ? error.message : 'the asset was not signed'),
@@ -289,6 +312,11 @@ export class CawgSignoffRequester {
   /** Ends the exchange without a word to the wallet; whoever waits for it gets `reason`. */
   public close(reason = 'The sign-off has ended') {
     this.module.close(this.outOfBandId, new Error(reason))
+  }
+
+  /** `expires_time` of the request, in seconds: nothing in the exchange may outlast it. */
+  private get deadline() {
+    return Math.floor((this.expiresAt.getTime() + SIGNING_MS) / 1000)
   }
 
   private approvalLeft() {
@@ -304,16 +332,19 @@ export class CawgSignoffRequester {
   }
 
   /** The next message of `type` in this thread. A decline or a problem report ends the wait. */
-  private async next(type: string, ms: number, late: string): Promise<DidCommV2PlaintextMessage> {
+  private async next(type: string, ms: number, late: string): Promise<ReceivedMessage> {
     const deadline = Date.now() + ms
     for (;;) {
       const message = await this.channel.next(deadline - Date.now(), () => new SignoffExpired(late))
-      const body = (message.body ?? {}) as { code?: unknown; comment?: unknown; reason?: unknown }
-      if (message.type === PROBLEM_REPORT_TYPE && [message.pthid, message.thid].includes(this.requestId)) {
+      const { body, plaintext } = message
+      if (message.type === PROBLEM_REPORT_TYPE && [plaintext.pthid, plaintext.thid].includes(this.requestId)) {
         throw new SignoffWalletProblem(plain(body.code), plain(body.comment))
       }
-      if (message.thid !== this.requestId) continue
-      if (message.type === SIGNOFF_TYPES.decline) throw new SignoffDeclined(plain(body.reason) || undefined)
+      if (plaintext.thid !== this.requestId) continue
+      if (message.type === SIGNOFF_TYPES.decline) {
+        this.check(message, { body: [], optionalBody: ['reason'] })
+        throw new SignoffDeclined(plain(body.reason) || undefined)
+      }
       if (message.type === type) return message
     }
   }

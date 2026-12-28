@@ -12,10 +12,13 @@ export interface SignedAsset {
   mode: 'direct' | 'delegated'
   requesterDid: string
   purpose: string
-  /** The asset as announced: title, format, the original upload's hash. */
-  title?: string
+  /** The asset's format, as announced. */
   format?: string
-  /** From `ack`: the new manifest and the signed asset's hash (base64url SHA-256). */
+  /** What the wallet checked before it signed. `preview`: the thumbnail and summaries are the requester's word, except
+   *  for the assertions announced with their content. */
+  assurance: 'preview'
+  /** From `ack`, unchecked: the new manifest and the signed asset's hash (base64url SHA-256). The wallet confirms the
+   *  identity assertion, not that it is in a file. */
   manifestLabel?: string
   assetSha256?: string
   /** The identity assertion's label in that manifest, and what it covers. */

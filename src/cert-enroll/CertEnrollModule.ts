@@ -3,7 +3,6 @@
 // sent. The exchange itself is in CertEnrollment.ts.
 import { type AgentContext, type DependencyManager, EventEmitter, type Module, utils } from '@credo-ts/core'
 import {
-  type DidCommAttachment,
   type DidCommConnectionRecord,
   DidCommEventTypes,
   DidCommFeatureRegistry,
@@ -19,62 +18,32 @@ import {
   ReturnRouteTypes,
 } from '@credo-ts/didcomm'
 
+import { PlaintextStore, type ReceivedMessage } from '../common/messages.js'
+import { makeTrust, type Trust, type TrustOverrides } from '../common/trust.js'
 import { CERT_ENROLL_PIURI, CERT_ENROLL_TYPES, PROBLEM_REPORT_TYPE } from './protocol.js'
 
+// Credo needs a class for each message it takes. What they say is read from the plaintext (see ReceivedMessage).
 abstract class CertEnrollInboundMessage extends DidCommMessage {
   public constructor() {
     super()
     Object.assign(this, { supportedDidCommVersions: ['v2'] })
   }
-
-  public attachment(id: string): DidCommAttachment | undefined {
-    return this.appendedAttachments?.find((a) => a.id === id)
-  }
-}
-
-// Credo keeps a v2 body's fields on the inbound message instance, so these classes only type them.
-
-// The body's fields, which Credo sets on the instance (an interface, as Babel can't strip `declare` fields)
-export interface CertEnrollChallengeMessage {
-  nonce: string
-  method: string
-  alg?: string[]
-  sent_to?: string
 }
 export class CertEnrollChallengeMessage extends CertEnrollInboundMessage {
   public static readonly type = parseMessageType(CERT_ENROLL_TYPES.challenge)
   public readonly type = CertEnrollChallengeMessage.type.messageTypeUri
 }
-
-// The body's fields, which Credo sets on the instance (an interface, as Babel can't strip `declare` fields)
-export interface CertEnrollStatusMessage {
-  state: string
-  fingerprint?: string
-}
 export class CertEnrollStatusMessage extends CertEnrollInboundMessage {
   public static readonly type = parseMessageType(CERT_ENROLL_TYPES.status)
   public readonly type = CertEnrollStatusMessage.type.messageTypeUri
-}
-
-// The body's fields, which Credo sets on the instance (an interface, as Babel can't strip `declare` fields)
-export interface CertEnrollIssueMessage {
-  serial: string
-  not_after: string
-  assurance?: string
 }
 export class CertEnrollIssueMessage extends CertEnrollInboundMessage {
   public static readonly type = parseMessageType(CERT_ENROLL_TYPES.issue)
   public readonly type = CertEnrollIssueMessage.type.messageTypeUri
 }
-
-// The body's fields, which Credo sets on the instance (an interface, as Babel can't strip `declare` fields)
-export interface CertEnrollAckMessage {
-  serial: string
-  status?: string
-}
-export class CertEnrollAckMessage extends CertEnrollInboundMessage {
-  public static readonly type = parseMessageType(CERT_ENROLL_TYPES.ack)
-  public readonly type = CertEnrollAckMessage.type.messageTypeUri
+export class CertEnrollDeclineMessage extends CertEnrollInboundMessage {
+  public static readonly type = parseMessageType(CERT_ENROLL_TYPES.decline)
+  public readonly type = CertEnrollDeclineMessage.type.messageTypeUri
 }
 
 /** A message given as its complete v2 plaintext: Credo sends it as it is. */
@@ -95,10 +64,7 @@ class CertEnrollOutboundMessage extends DidCommMessage {
 
 /** What the CA sent on a connection. */
 export type CertEnrollReceived =
-  | { kind: 'challenge'; message: CertEnrollChallengeMessage }
-  | { kind: 'status'; message: CertEnrollStatusMessage }
-  | { kind: 'issue'; message: CertEnrollIssueMessage }
-  | { kind: 'ack'; message: CertEnrollAckMessage }
+  | { kind: 'challenge' | 'status' | 'issue' | 'decline'; message: ReceivedMessage }
   | { kind: 'problem'; code: string; comment: string }
 
 class Inbox {
@@ -144,6 +110,13 @@ export class CertEnrollModule implements Module {
   // handlers and listeners are added only once
   private readonly initialized = new WeakSet<object>()
 
+  /** `trust` replaces how DIDs are resolved, for example in tests. */
+  public constructor(private readonly options: { trust?: TrustOverrides } = {}) {}
+
+  public trust(agentContext: AgentContext): Trust {
+    return makeTrust(agentContext, this.options.trust)
+  }
+
   public register(dependencyManager: DependencyManager) {
     dependencyManager.registerInstance(CertEnrollModule, this)
   }
@@ -151,17 +124,19 @@ export class CertEnrollModule implements Module {
   public async initialize(agentContext: AgentContext) {
     if (this.initialized.has(agentContext.dependencyManager)) return
     this.initialized.add(agentContext.dependencyManager)
+    const plaintexts = PlaintextStore.for(agentContext)
     const queue =
-      (kind: 'challenge' | 'status' | 'issue' | 'ack') =>
+      (kind: 'challenge' | 'status' | 'issue' | 'decline') =>
       async (ctx: { message: DidCommMessage; connection?: DidCommConnectionRecord }) => {
-        if (ctx.connection) this.inbox(ctx.connection.id).push({ kind, message: ctx.message } as CertEnrollReceived)
+        const message = plaintexts.get(ctx.message.id, ctx.connection)
+        if (ctx.connection && message) this.inbox(ctx.connection.id).push({ kind, message })
         return undefined
       }
     const handlers: DidCommMessageHandler[] = [
       { supportedMessages: [CertEnrollChallengeMessage], handle: queue('challenge') },
       { supportedMessages: [CertEnrollStatusMessage], handle: queue('status') },
       { supportedMessages: [CertEnrollIssueMessage], handle: queue('issue') },
-      { supportedMessages: [CertEnrollAckMessage], handle: queue('ack') },
+      { supportedMessages: [CertEnrollDeclineMessage], handle: queue('decline') },
     ]
     agentContext.dependencyManager.resolve(DidCommMessageHandlerRegistry).registerMessageHandlers(handlers)
     agentContext.dependencyManager
@@ -210,7 +185,7 @@ export class CertEnrollModule implements Module {
   public async send(
     agentContext: AgentContext,
     connection: DidCommConnectionRecord,
-    msg: Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string; id?: string },
+    msg: Omit<DidCommV2PlaintextMessage, 'id' | 'from' | 'to'> & { type: string; id?: string; expires_time: number },
     finish?: (addressed: DidCommV2PlaintextMessage) => Promise<DidCommV2PlaintextMessage>
   ): Promise<DidCommV2PlaintextMessage> {
     if (!connection.did || !connection.theirDid) throw new Error('The connection to the CA has no DIDs')

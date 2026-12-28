@@ -11,8 +11,10 @@ import {
   type X509RevocationCheckResult,
   X509ValidationError,
 } from '@credo-ts/core'
+import { AsnConvert } from '@peculiar/asn1-schema'
+import { Certificate, CertificatePolicies } from '@peculiar/asn1-x509'
 
-import { EKU_DOCUMENT_SIGNING } from './protocol.js'
+import { EKU_DOCUMENT_SIGNING, EKU_EMAIL_PROTECTION } from './protocol.js'
 
 /** A CAWG certificate the wallet holds, kept as a generic record. */
 export interface CawgCertificate {
@@ -29,6 +31,8 @@ export interface CawgCertificate {
   method: string
   /** base64url(SHA-256(DER)) of the root. */
   rootFingerprint: string
+  /** The did:web of the CA, proved on its challenge. Certificates from before draft revision 3 have none. */
+  caDid?: string
   /** When the wallet accepted it (ISO 8601). */
   issuedAt: string
 }
@@ -103,12 +107,41 @@ export async function checkIssuedChain(
   if (!leaf.extendedKeyUsage.map(String).includes(EKU_DOCUMENT_SIGNING)) {
     throw new CertificateChainError('The certificate is not for document signing')
   }
+  if (!leaf.extendedKeyUsage.map(String).includes(EKU_EMAIL_PROTECTION)) {
+    throw new CertificateChainError('The certificate is not for a person’s email')
+  }
   if (leaf.isCertificateAuthority) throw new CertificateChainError('The certificate is a CA certificate')
   const emails = leaf.subjectAlternativeNames.filter((n) => n.type === 'email').map((n) => n.value)
   if (emails.length !== 1 || emails[0].toLowerCase() !== expect.email.toLowerCase()) {
     throw new CertificateChainError(`The certificate names ${emails.join(', ') || 'no email'}, not ${expect.email}`)
   }
   return rootFingerprint
+}
+
+const CERTIFICATE_POLICIES = '2.5.29.32'
+
+/** Checks what an `issue` says about its certificate: the leaf's serial in lowercase hex without leading zeros, its
+ *  end in UTC, and a policy that is in it. Throws a CertificateChainError otherwise. */
+export function checkIssueBody(leafDer: Uint8Array, issue: { serial?: unknown; not_after?: unknown; assurance?: unknown }) {
+  const leaf = X509Certificate.fromRawCertificate(leafDer)
+  const serial = leaf.data.serialNumber.toLowerCase().replace(/^0+/, '') || '0'
+  if (issue.serial !== serial) throw new CertificateChainError(`The certificate's serial is ${serial}, not ${String(issue.serial)}`)
+  const notAfter = leaf.data.notAfter.toISOString().replace(/\.\d+Z$/, 'Z')
+  if (issue.not_after !== notAfter) {
+    throw new CertificateChainError(`The certificate ends ${notAfter}, not ${String(issue.not_after)}`)
+  }
+  if (issue.assurance !== undefined && !certificatePolicies(leaf).includes(String(issue.assurance))) {
+    throw new CertificateChainError(`The certificate does not carry the policy ${String(issue.assurance)}`)
+  }
+}
+
+/** The policy OIDs of a certificate. */
+export function certificatePolicies(certificate: X509Certificate): string[] {
+  const extension = AsnConvert.parse(certificate.rawCertificate, Certificate).tbsCertificate.extensions?.find(
+    (e) => e.extnID === CERTIFICATE_POLICIES
+  )
+  if (!extension) return []
+  return AsnConvert.parse(extension.extnValue.buffer, CertificatePolicies).map((p) => p.policyIdentifier)
 }
 
 export async function saveCawgCertificate(agentContext: AgentContext, certificate: CawgCertificate) {

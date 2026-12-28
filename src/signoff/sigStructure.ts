@@ -58,6 +58,8 @@ export function decodeSigStructure(toBeSigned: Uint8Array): SignerPayloadInfo {
   if (!Array.isArray(parts) || parts.length !== 4 || parts[0] !== 'Signature1') {
     throw new Error('not a COSE Signature1 Sig_structure')
   }
+  const externalAad = asBytes(parts[2])
+  if (!externalAad || externalAad.length) throw new Error('the Sig_structure has external data')
   const protectedBytes = asBytes(parts[1])
   let x5chain: Uint8Array[] | undefined
   let alg: number | undefined
@@ -122,7 +124,7 @@ export interface SigStructureExpectations {
 
 /** sig_type is cawg.x509.cose and alg EdDSA; the references are exactly the announced labels plus the hard binding,
  *  each once; role is the roles shown; signer_payload has no other fields (no `expected_*`); consent and the
- *  delegation are referenced when they apply; a protected x5chain is the chain the wallet sent (the same
+ *  delegation are referenced when they apply; the protected x5chain is the chain the wallet sent (the same
  *  certificates in the same order, leaf first; the root may be left out). Throws with the reason otherwise. */
 export function checkSigStructure(info: SignerPayloadInfo, expect: SigStructureExpectations) {
   if (info.sigType !== 'cawg.x509.cose') throw new Error(`unexpected sig_type ${info.sigType}`)
@@ -139,7 +141,9 @@ export function checkSigStructure(info: SignerPayloadInfo, expect: SigStructureE
       `the referenced assertions (${referenced.join(', ')}) are not the announced ones (${expected.join(', ')})`
     )
   }
-  if (!info.referenced.some(isHardBinding)) throw new Error('no hard-binding assertion is referenced')
+  const bindings = info.referenced.filter(isHardBinding).length
+  if (!bindings) throw new Error('no hard-binding assertion is referenced')
+  if (bindings > 1) throw new Error('more than one hard-binding assertion is referenced')
   if ([...info.roles].sort().join() !== [...expect.roles].sort().join()) {
     throw new Error(`the roles signed (${info.roles.join(', ')}) are not the ones shown (${expect.roles.join(', ')})`)
   }
@@ -149,13 +153,10 @@ export function checkSigStructure(info: SignerPayloadInfo, expect: SigStructureE
   if (expect.delegated && !info.referenced.includes('cawg.delegation')) {
     throw new Error('the delegation is not referenced')
   }
-  if (info.x5chain) {
-    const sent = expect.chain
-    const same =
-      info.x5chain.length > 0 &&
-      info.x5chain.length <= sent.length &&
-      info.x5chain.every((cert, i) => sameBytes(cert, sent[i]))
-    if (!same) throw new Error("the x5chain in the protected header is not this wallet's certificate chain")
+  const { x5chain = [] } = info
+  const sent = expect.chain
+  if (!x5chain.length || x5chain.length > sent.length || !x5chain.every((cert, i) => sameBytes(cert, sent[i]))) {
+    throw new Error("the x5chain in the protected header is not this wallet's certificate chain")
   }
 }
 
