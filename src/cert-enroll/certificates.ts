@@ -141,8 +141,15 @@ export function certificatePolicies(certificate: X509Certificate): string[] {
     (e) => e.extnID === CERTIFICATE_POLICIES
   )
   if (!extension) return []
-  return AsnConvert.parse(extension.extnValue.buffer, CertificatePolicies).map((p) => p.policyIdentifier)
+  return AsnConvert.parse(extension.extnValue.buffer, CertificatePolicies).map((p) => decimalOid(p.policyIdentifier))
 }
+
+/** An OID in decimal throughout. asn1js writes a number too long for it, as in an OID made from a UUID (`2.25.…`), as
+ *  `{0d511b…}`: the hex of its base-128 digits, a byte each. */
+const decimalOid = (oid: string) =>
+  oid.replace(/\{((?:[0-9a-f]{2})+)\}/gi, (_, digits: string) =>
+    (digits.match(/../g) as string[]).reduce((n, digit) => n * BigInt(128) + BigInt(parseInt(digit, 16)), BigInt(0)).toString()
+  )
 
 export async function saveCawgCertificate(agentContext: AgentContext, certificate: CawgCertificate) {
   await agentContext.dependencyManager.resolve(GenericRecordsApi).save({
