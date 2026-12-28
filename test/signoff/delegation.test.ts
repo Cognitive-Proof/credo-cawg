@@ -90,6 +90,8 @@ async function begin(wallet: Agent, goal: string, body: JsonObject, attachments:
     {
       type: SIGNOFF_TYPES.request,
       pthid: peer.invitationId,
+      // Longer than the replies' 300 s, which may not outlast it even when the clock ticks in between
+      expires_time: Math.floor(Date.now() / 1000) + 900,
       body: {
         purpose: 'Test',
         requester_did: requester.did,
