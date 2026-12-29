@@ -58,9 +58,14 @@ export async function verifyEd25519(
 export async function addProof(
   doc: Json,
   signer: DidKeySigner,
-  created = new Date().toISOString().replace(/\.\d+Z$/, 'Z')
+  created = new Date().toISOString().replace(/\.\d+Z$/, 'Z'),
+  /** More of the proof's options, which the signature covers too. */
+  options: Json = {}
 ): Promise<Json> {
   const proof: Json = {
+    // The cryptosuite has the proof repeat the document's contexts, and verifiers go by the proof's own
+    ...(doc['@context'] === undefined ? {} : { '@context': doc['@context'] }),
+    ...options,
     type: 'DataIntegrityProof',
     cryptosuite: 'eddsa-jcs-2022',
     created,

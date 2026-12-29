@@ -18,6 +18,8 @@ export const CERT_ENROLL_GOAL_CODE = 'cawg.cert-enroll'
 export const PROBLEM_REPORT_TYPE = 'https://didcomm.org/report-problem/2.0/problem-report'
 export const PROOF_STATEMENT_TYPE = `${CERT_ENROLL_PIURI}/proof`
 export const PROOF_ID = 'proof'
+/** Renewal: the same statement as the `proof`, signed by the key of the certificate being renewed. */
+export const PRIOR_PROOF_ID = 'prior-proof'
 /** The attachment with which a CA proves, on its `challenge`, that it is its `ca_did`. */
 export const CA_PROOF_ID = 'ca-proof'
 
@@ -31,7 +33,21 @@ export const CertEnrollProblem = {
   expired: 'e.p.msg.cawg-cert-enroll.expired',
   notConfirmed: 'e.p.msg.cawg-cert-enroll.not-confirmed',
   unexpectedMessage: 'e.p.msg.cawg-cert-enroll.unexpected-message',
+  /** The CA won't renew that certificate: enroll again without `renews`. */
+  renewalRefused: 'e.p.msg.cawg-cert-enroll.renewal-refused',
+  /** A revocation isn't signed by who may revoke, or is for another certificate. */
+  keyBinding: 'e.p.msg.cawg-cert-enroll.key-binding',
+  statusUnavailable: 'e.p.msg.cawg-cert-enroll.status-unavailable',
 } as const
+
+/** Why a certificate is revoked: the RFC 5280 `CRLReason` names. */
+export type RevocationReason =
+  | 'unspecified'
+  | 'keyCompromise'
+  | 'affiliationChanged'
+  | 'superseded'
+  | 'cessationOfOperation'
+  | 'privilegeWithdrawn'
 
 /** The proofing methods. */
 export type CertEnrollMethod = 'enrollment' | 'email-code' | 'did-web' | 'renewal'

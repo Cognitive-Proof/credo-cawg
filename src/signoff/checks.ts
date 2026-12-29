@@ -8,6 +8,7 @@ import { sameJson } from '../common/jcs.js'
 import { isObject, type MessageShape } from '../common/messages.js'
 import { makeTrust, type StatusEntry, type Trust } from '../common/trust.js'
 import { checkSignerChain } from './chain.js'
+import { checkCosign } from './cosign.js'
 import { addProof, type DidKeySigner, isEd25519DidKey, privateTermsDigest, verifyProofs } from './credentials.js'
 import {
   CONSENT_LABEL,
@@ -26,6 +27,7 @@ import {
   STATUS_CONTEXT,
 } from './protocol.js'
 import { SignoffRefusal } from './refusal.js'
+import { checkZcapRequest } from './zcap.js'
 
 const COMMON_BODY = ['mode', 'purpose', 'requester_did', 'challenge', 'x509']
 const shape = (more: MessageShape): MessageShape => ({
@@ -50,7 +52,19 @@ export const REQUEST_SHAPES: Record<string, MessageShape> = {
   }),
   delegate: shape({ body: ['delegation'] }),
   accept: shape({ body: ['delegation'], attachments: ['delegation', 'principal_x5c'] }),
+  identify: shape({ body: [], optionalBody: ['cards', 'signer_key'] }),
+  cosign: shape({
+    body: ['asset'],
+    optionalBody: ['cards', 'signer_key'],
+    attachments: ['thumb', 'credential-0'],
+    optionalAttachments: (id) => /^(credential|agreement)-(0|[1-9]\d{0,3})$/.test(id) || isBindingEvidence(id),
+  }),
 }
+/** What a `delegate` request for a capability has. */
+export const ZCAP_REQUEST_SHAPE = shape({ body: ['delegation'], optionalBody: ['cards', 'signer_key'] })
+
+/** `cosign`: what a requester may send so that a wallet can check the binding itself. This one doesn't. */
+const isBindingEvidence = (id: string) => id === 'asset-layout' || id.startsWith('c2pa.hash.')
 
 /** Who the wallet is: its certified key, its certificate's email(s) and the root its chain leads to. */
 export interface SignoffIdentity {
@@ -130,7 +144,10 @@ export async function checkRequest(
   if (request.signerKey && request.signerKey !== self.didKey) {
     throw new SignoffRefusal(SignoffProblem.untrustedCert, 'the request asks for another key than this wallet’s')
   }
-  if (request.mode === 'direct' || request.mode === 'delegated') checkAsset(request)
+  if (['direct', 'delegated', 'cosign'].includes(request.mode)) checkAsset(request)
+  if (request.cards && !(Array.isArray(request.cards) && request.cards.every((c) => isObject(c) && isText(c.issuer) && isText(c.type)))) {
+    throw new SignoffRefusal(SignoffProblem.payloadMismatch, 'a card needs an issuer and a type')
+  }
   if (request.thumbnail && base64Bytes(request.thumbnail.base64) > MAX_THUMBNAIL_BYTES) {
     throw new SignoffRefusal(SignoffProblem.tooLarge, 'the thumbnail is larger than 256 KB')
   }
@@ -139,6 +156,10 @@ export async function checkRequest(
   }
   switch (request.mode) {
     case 'delegate':
+      if (request.zcap) {
+        await checkZcap(request, self, trust, now)
+        break
+      }
       checkDelegate(request, now)
       await checkAuthority(trust, request.requesterDid, request.delegationRequest!.status)
       break
@@ -148,8 +169,29 @@ export async function checkRequest(
     case 'delegated':
       await checkDelegated(agentContext, request, self, trust, now)
       break
+    case 'cosign':
+      await checkCosign(agentContext, request, self, now)
+      for (const [n, credential] of (request.credentials ?? []).entries()) {
+        await checkConsentTerms(request, credential, request.agreements?.[n], trust)
+      }
+      break
   }
   if (request.consent) await checkConsent(agentContext, request, self, trust)
+}
+
+const isText = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+
+/** A `delegate` request for a capability: what it allows is sane, somebody may say that it is revoked, and the agent is
+ *  not the person. */
+async function checkZcap(request: SignoffRequest, self: SignoffIdentity, trust: Trust, now: number) {
+  const invalid = (reason: string) => new SignoffRefusal(SignoffProblem.delegationInvalid, reason)
+  checkZcapRequest(request.zcap, now)
+  const { agent, status } = request.zcap!
+  if (agent === self.didKey) throw invalid('the agent is this wallet’s own key')
+  if (request.asset || request.consentRef || request.consent) throw invalid('a delegate request carries no asset or consent')
+  if (!isObject(status)) throw invalid('the delegation has no status entry')
+  checkStatusEntry(status, invalid)
+  await checkAuthority(trust, request.requesterDid, status)
 }
 
 const SHA256 = /^[\w-]{42}[AEIMQUYcgkosw048]$/
@@ -158,7 +200,8 @@ function checkAsset(request: SignoffRequest) {
   const malformed = (reason: string) => new SignoffRefusal(SignoffProblem.payloadMismatch, reason)
   const { asset } = request
   if (!isObject(asset)) throw malformed(`a ${request.mode} request needs an asset`)
-  const extra = Object.keys(asset).find((k) => !['format', 'sha256', 'thumbnail', 'active_manifest'].includes(k))
+  const known = ['format', 'sha256', 'thumbnail', 'active_manifest', ...(request.mode === 'cosign' ? ['binding'] : [])]
+  const extra = Object.keys(asset).find((k) => !known.includes(k))
   if (extra) throw malformed(`the asset has an unexpected field \`${extra}\``)
   if (typeof asset.format !== 'string' || !SHA256.test(String(asset.sha256)) || asset.thumbnail !== '#thumb') {
     throw malformed('the asset needs a format, a SHA-256 and a thumbnail')
@@ -398,14 +441,25 @@ export async function checkConsent(
   if (!request.assertions.some((a) => a.label === CONSENT_LABEL)) {
     throw tampered('consent is attached but `cawg.consent` is not announced')
   }
+  await checkConsentTerms(request, credential, request.agreement, trust)
+}
+
+/** What a consent has beside its public terms: the private agreement, which must match its digest, and who can revoke it. */
+async function checkConsentTerms(
+  request: SignoffRequest,
+  credential: Json,
+  agreement: SignoffRequest['agreement'],
+  trust: Trust
+) {
+  const tampered = (reason: string) => new SignoffRefusal(SignoffProblem.consentTampered, reason)
   const terms = subjectOf(credential).privateTermsDigest as Json | undefined
-  if (Boolean(terms) !== Boolean(request.agreement)) {
+  if (Boolean(terms) !== Boolean(agreement)) {
     throw tampered('the private agreement and the credential’s privateTermsDigest must come together')
   }
-  if (terms && request.agreement) {
+  if (terms && agreement) {
     let digest: string
     try {
-      digest = privateTermsDigest(request.agreement.salt, request.agreement.agreement)
+      digest = privateTermsDigest(agreement.salt, agreement.agreement)
     } catch (error) {
       throw tampered((error as Error).message)
     }

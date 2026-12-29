@@ -1,9 +1,12 @@
 // Whole enrollments: this package's wallet, and a CA that the test plays.
-import { type Agent, DidKey, Kms } from '@credo-ts/core'
+import { type Agent, DidKey, EventEmitter, Kms } from '@credo-ts/core'
 import { WebSocketServer } from 'ws'
 
 import {
   CA_PROOF_ID,
+  CAWG_CERTIFICATE_REVOKED_EVENT,
+  type CawgCertificate,
+  type CawgCertificateRevokedEvent,
   CawgSignoffRequesterModule,
   CERT_ENROLL_TYPES,
   CertEnrollment,
@@ -16,6 +19,8 @@ import {
   type JsonObject,
   keyFingerprint,
   PROOF_STATEMENT_TYPE,
+  revokeCertificate,
+  type StatusDecision,
   verifyProof,
 } from '../../src/index.js'
 import { makeAgent, makeCa, makeDidWeb, makePeer, takeTypes } from '../agents.js'
@@ -26,13 +31,16 @@ const nonce = Buffer.alloc(32, 5).toString('base64url')
 
 let caAgent: Agent
 let wallet: Agent
+let status: StatusDecision = 'active'
 let ca: Awaited<ReturnType<typeof makeCa>>
 
 beforeAll(async () => {
   const server = new WebSocketServer({ port: 0 })
   caAgent = makeAgent({ peer: new CawgSignoffRequesterModule() }, server)
-  wallet = makeAgent({ enroll: new CertEnrollModule({ trust: { resolveDid: async () => caDid.document } }) })
-  takeTypes(caAgent, [CERT_ENROLL_TYPES.request, CERT_ENROLL_TYPES.response, CERT_ENROLL_TYPES.ack, CERT_ENROLL_TYPES.decline])
+  wallet = makeAgent({ enroll: new CertEnrollModule({
+      trust: { resolveDid: async () => caDid.document, certificateStatus: async () => status },
+    }) })
+  takeTypes(caAgent, [CERT_ENROLL_TYPES.request, CERT_ENROLL_TYPES.response, CERT_ENROLL_TYPES.ack, CERT_ENROLL_TYPES.decline, CERT_ENROLL_TYPES.revoke])
   await caAgent.initialize()
   await wallet.initialize()
   ca = await makeCa(caAgent)
@@ -44,7 +52,7 @@ afterAll(async () => {
 
 /** Starts an enrollment, up to the challenge. */
 async function begin(
-  method: 'email-code' | 'enrollment',
+  method: 'email-code' | 'enrollment' | 'renewal',
   options: Partial<CertEnrollOptions> = {},
   challenge: JsonObject = {},
   signer = caDid.signer
@@ -176,4 +184,107 @@ test('an issue that misstates its certificate is refused, and nothing is stored'
   await submitted
   expect((await findCawgCertificates(wallet.context)).map((c) => c.didKey)).not.toContain(didKey)
   await enrollment.close()
+})
+
+describe('a certificate the wallet has', () => {
+  /** One from an enrollment, with the CA's connection kept or not. */
+  async function enrolled(options: Partial<CertEnrollOptions> = {}) {
+    const { peer, started, issue } = await begin('email-code', options)
+    const { enrollment } = await started
+    const submitted = enrollment.submitCode('482910', { matchesEmail: true })
+    await peer.next('/response')
+    await issue()
+    const step = await submitted
+    await peer.next('/ack')
+    await enrollment.close()
+    if (step.step !== 'issued') throw new Error(step.step)
+    return { peer, certificate: step.certificate }
+  }
+  const stored = async (certificate: CawgCertificate) =>
+    (await findCawgCertificates(wallet.context)).find((c) => c.didKey === certificate.didKey)
+
+  test('is renewed: both keys sign, nobody is asked anything, and the old one stays', async () => {
+    const { certificate: old } = await enrolled()
+    const { peer, started, request, didKey, issue } = await begin('renewal', { renews: old, trustedCas: [] })
+    expect(request.body).toMatchObject({ renews: old.serial, key: didKey })
+    expect(didKey).not.toBe(old.didKey)
+    const response = await peer.next('/response')
+    expect(response.body).toEqual({ nonce })
+    const verify = (did: string, id: string) =>
+      verifyProof(
+        caAgent.context,
+        response.plaintext,
+        { kid: didKeyMethod(did), x: ed25519Jwk(did).x },
+        { type: PROOF_STATEMENT_TYPE, id, proofIds: ['proof', 'prior-proof'] }
+      )
+    await expect(verify(didKey, 'proof')).resolves.toBe(true)
+    await expect(verify(old.didKey, 'prior-proof')).resolves.toBe(true)
+    await issue()
+    const { enrollment, step } = await started
+    expect(step).toMatchObject({ step: 'issued', certificate: { didKey, renews: old.serial, method: 'renewal' } })
+    await enrollment.close()
+    await expect(stored(old)).resolves.toEqual(old)
+  })
+
+  test('is not renewed by another CA, for another email, or once revoked', async () => {
+    const { certificate } = await enrolled()
+    const elsewhere = await begin('renewal', { renews: { ...certificate, caDid: 'did:web:other.example' } })
+    await expect(elsewhere.started).rejects.toMatchObject({ code: CertEnrollProblem.caUnverified })
+    const start = (renews: CawgCertificate) =>
+      CertEnrollment.start(wallet.context, { invitationUrl: 'https://x.example', email, acceptedRoots: [], renews })
+    await expect(start({ ...certificate, email: 'sam@example.com' })).rejects.toThrow('is for sam@example.com')
+    const revoked = { by: 'ca' as const, at: '', status: 'revoked' as const }
+    await expect(start({ ...certificate, revoked })).rejects.toThrow('was revoked')
+  })
+
+  test('a challenge to renew is refused when nothing is renewed', async () => {
+    const { started } = await begin('renewal')
+    await expect(started).rejects.toMatchObject({ code: CertEnrollProblem.unexpectedMessage })
+  })
+
+  test('is revoked by the wallet, and what the CRL says is kept with it', async () => {
+    const { certificate } = await enrolled()
+    const revoke = async (acked = certificate.serial) => {
+      const peer = await makePeer(caAgent, 'cawg.cert-enroll')
+      const revoking = revokeCertificate(wallet.context, certificate, { invitationUrl: peer.url, reason: 'keyCompromise' })
+      revoking.catch(() => undefined)
+      const message = await peer.next('/revoke')
+      expect(message.body).toEqual({ serial: certificate.serial, reason: 'keyCompromise' })
+      await expect(provesKey(message, certificate.didKey)).resolves.toBe(true)
+      await peer.send({ type: CERT_ENROLL_TYPES.ack, thid: message.id, body: { serial: acked } })
+      return revoking
+    }
+    await expect(revoke('ff')).rejects.toThrow('another certificate')
+    expect((await stored(certificate))?.revoked).toBeUndefined()
+    await expect(revoke()).resolves.toMatchObject({ revoked: { by: 'wallet', status: 'active' } })
+    status = 'revoked'
+    try {
+      await expect(revoke()).resolves.toMatchObject({ revoked: { status: 'revoked' } })
+    } finally {
+      status = 'active'
+    }
+    expect((await stored(certificate))?.revoked).toMatchObject({ reason: 'keyCompromise', status: 'revoked' })
+  })
+
+  test('is revoked by the CA, on the connection it was issued on and by a key of its did:web', async () => {
+    const { peer, certificate } = await enrolled({ keepConnection: true })
+    const { peer: other, certificate: another } = await enrolled({ keepConnection: true })
+    const events = wallet.context.dependencyManager.resolve(EventEmitter)
+    const heard: CawgCertificate[] = []
+    events.on<CawgCertificateRevokedEvent>(CAWG_CERTIFICATE_REVOKED_EVENT, (e) => void heard.push(e.payload.certificate))
+    const revoke = (from: typeof peer, signer = caDid.signer) =>
+      from.send(
+        { type: CERT_ENROLL_TYPES.revoke, body: { serial: certificate.serial, reason: 'privilegeWithdrawn' } },
+        { signer, type: PROOF_STATEMENT_TYPE, id: 'proof' }
+      )
+    await revoke(peer, makeDidWeb(caDid.did).signer)
+    await expect(peer.next('/ack')).rejects.toThrow(CertEnrollProblem.keyBinding)
+    await revoke(other)
+    await expect(other.next('/ack')).rejects.toThrow(CertEnrollProblem.keyBinding)
+    expect(heard).toEqual([])
+    await revoke(peer)
+    await vi.waitFor(() => expect(heard).toHaveLength(1), 5000)
+    expect(heard[0]).toMatchObject({ serial: certificate.serial, revoked: { by: 'ca', reason: 'privilegeWithdrawn' } })
+    expect((await stored(another))?.revoked).toBeUndefined()
+  })
 })

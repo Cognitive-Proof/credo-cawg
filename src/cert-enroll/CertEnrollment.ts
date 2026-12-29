@@ -9,6 +9,9 @@
 //                                confirmed it on the CA's website
 //   step.step === 'issued'     → step.certificate is checked, stored and acked
 //
+// With `renews`, a certificate the wallet holds, the CA usually asks for nothing: the first step is then `issued`.
+// `revokeCertificate` revokes one.
+//
 // Spec: CAWG Certificate Enrollment 1.0, draft revision 3. The CA's integration brief:
 // ca-example-cawg/docs/wallet-integration.md.
 import { type AgentContext, DidKey, Kms, TypedArrayEncoder, X509Api } from '@credo-ts/core'
@@ -22,7 +25,7 @@ import {
 
 import { didWebName, verifyDidWebProof } from '../common/didWeb.js'
 import { attachmentBase64, MessageError, type MessageShape, type ReceivedMessage } from '../common/messages.js'
-import { attachProof, didKeyMethod, type ProofSigner } from '../common/proof.js'
+import { attachProof, didKeyMethod, ed25519Jwk, type ProofSigner } from '../common/proof.js'
 import { CertEnrollModule, type CertEnrollReceived } from './CertEnrollModule.js'
 import {
   type CawgCertificate,
@@ -31,6 +34,7 @@ import {
   checkIssuedChain,
   pemCertificates,
   saveCawgCertificate,
+  updateCawgCertificate,
 } from './certificates.js'
 import {
   CA_PROOF_ID,
@@ -38,9 +42,11 @@ import {
   CERT_ENROLL_TYPES,
   CertEnrollProblem,
   keyFingerprint,
+  PRIOR_PROOF_ID,
   PROBLEM_REPORT_TYPE,
   PROOF_ID,
   PROOF_STATEMENT_TYPE,
+  type RevocationReason,
 } from './protocol.js'
 
 /** How long to wait for the CA to answer a message. */
@@ -49,7 +55,9 @@ export const CERT_ENROLL_REPLY_MS = 60_000
 export const CERT_ENROLL_EXCHANGE_MS = 60 * 60_000
 
 /** The longest a challenge may wait for its response, in seconds. */
-const MAX_CHALLENGE_SECONDS = { 'email-code': 600, enrollment: 900 } as const
+const MAX_CHALLENGE_SECONDS = { 'email-code': 600, enrollment: 900, renewal: 900 } as const
+/** How long a `revoke` may take to arrive, in seconds. */
+const REVOKE_SECONDS = 3600
 type Method = keyof typeof MAX_CHALLENGE_SECONDS
 
 /** `ca` is the CA's domain, proved; `fingerprint` is that of the wallet's own key. */
@@ -71,6 +79,12 @@ export interface CertEnrollOptions {
   acceptedRoots: string[]
   /** The did:web of each CA to go on with without asking the person. */
   trustedCas?: string[]
+  /** Renews this certificate: the same email, a new key. The old certificate is not revoked, and its key is kept: the
+   *  grants made with it need both. The invitation must be the same CA's. */
+  renews?: CawgCertificate
+  /** Keeps the connection to the CA after the certificate is issued, to hear when the CA revokes it. The app then has a
+   *  connection that is not a contact. Without it, the CA's CRL says the same. */
+  keepConnection?: boolean
 }
 
 /** The CA refused (its problem report), or the wallet refused the certificate. Show `message` to the person. */
@@ -128,6 +142,13 @@ export class CertEnrollment {
     const deps = agentContext.dependencyManager
     const email = options.email.trim()
     if (!/^[^\s@]+@[^\s@]+$/.test(email)) throw new CertEnrollError(`${options.email} is not an email address`)
+    const { renews } = options
+    if (renews && renews.email.toLowerCase() !== email.toLowerCase()) {
+      throw new CertEnrollError(`The certificate to renew is for ${renews.email}, not ${email}`)
+    }
+    if (renews && (renews.revoked || Date.parse(renews.notAfter) <= Date.now())) {
+      throw new CertEnrollError('That certificate has expired or was revoked. Get a new one instead')
+    }
 
     const { outOfBandRecord, connectionRecord } = await deps
       .resolve(DidCommOutOfBandApi)
@@ -167,6 +188,7 @@ export class CertEnrollment {
           key: key.didKey,
           // The CA uses `enrollment` for an invitation from its website, `email-code` for a public one
           proofing: ['enrollment', 'email-code'],
+          ...(renews ? { renews: renews.serial } : {}),
         },
         attachments: [
           {
@@ -243,6 +265,9 @@ export class CertEnrollment {
     try {
       message.checkTimes({ deadline: this.deadline })
       if (typeof caDid !== 'string') throw new Error('the challenge names no certificate authority')
+      if (this.options.renews?.caDid && this.options.renews.caDid !== caDid) {
+        throw new Error(`${caDid} did not issue the certificate to renew`)
+      }
       await verifyDidWebProof(
         this.agentContext,
         this.module.trust(this.agentContext).resolveDid,
@@ -254,7 +279,8 @@ export class CertEnrollment {
       const code = error instanceof MessageError ? problemOf(error) : CertEnrollProblem.caUnverified
       return this.refuse(code, `The certificate authority could not be verified: ${(error as Error).message}`)
     }
-    if (typeof method !== 'string' || !Object.hasOwn(MAX_CHALLENGE_SECONDS, method)) {
+    const known = typeof method === 'string' && Object.hasOwn(MAX_CHALLENGE_SECONDS, method)
+    if (!known || (method === 'renewal' && !this.options.renews)) {
       return this.refuse(
         CertEnrollProblem.unexpectedMessage,
         `The certificate authority asked for ${String(method)}, which this wallet can't do`
@@ -287,10 +313,17 @@ export class CertEnrollment {
     const { caDid, method, sentTo } = this.challenge
     const ca = didWebName(caDid)
     const { fingerprint } = this
-    if (!this.caApproved && !this.options.trustedCas?.includes(caDid)) return { step: 'approve-ca', ca, caDid, fingerprint }
+    // The CA that issued the certificate to renew was approved then
+    const trusted = this.options.trustedCas?.includes(caDid) || this.options.renews?.caDid === caDid
+    if (!this.caApproved && !trusted) return { step: 'approve-ca', ca, caDid, fingerprint }
     this.caApproved = true
     if (method === 'email-code') return { step: 'code', ca, fingerprint, sentTo }
     await this.respond({})
+    if (method === 'renewal') {
+      const next = await this.next(CERT_ENROLL_REPLY_MS)
+      if (next.kind !== 'issue') throw unexpected(next, 'the certificate')
+      return this.accept(next.message)
+    }
     return { step: 'confirm', ca, fingerprint }
   }
 
@@ -338,10 +371,12 @@ export class CertEnrollment {
     if (!this.finished) await this.send({ type: CERT_ENROLL_TYPES.decline, thid: this.threadId, body: { reason } })
   }
 
-  /** Ends the exchange: removes the connection to the CA, and the key if no certificate was stored for it. */
+  /** Ends the exchange: removes the connection to the CA (but see `keepConnection`), and the key if no certificate was
+   *  stored for it. */
   public async close() {
     const deps = this.agentContext.dependencyManager
     this.module.close(this.connection.id)
+    if (this.finished && this.options.keepConnection) return
     await deps
       .resolve(DidCommConnectionsApi)
       .deleteById(this.connection.id)
@@ -358,22 +393,6 @@ export class CertEnrollment {
     }
   }
 
-  private signer(): ProofSigner {
-    const kms = this.agentContext.dependencyManager.resolve(Kms.KeyManagementApi)
-    return {
-      kid: didKeyMethod(this.key.didKey),
-      sign: async (data) =>
-        (
-          await kms.sign({
-            keyId: this.key.keyId,
-            algorithm: 'EdDSA',
-            data,
-            expectedPublicJwk: this.key.publicJwk.toJson() as Kms.KmsJwkPublicAsymmetric,
-          })
-        ).signature,
-    }
-  }
-
   private async respond(extra: Record<string, unknown>) {
     const { nonce, expiresTime } = this.trusted()
     if (Date.now() / 1000 >= expiresTime) {
@@ -382,7 +401,14 @@ export class CertEnrollment {
     return this.send(
       { type: CERT_ENROLL_TYPES.response, thid: this.threadId, body: { nonce, ...extra } },
       this.deadline,
-      (msg) => attachProof(msg, this.signer(), { type: PROOF_STATEMENT_TYPE, id: PROOF_ID })
+      async (msg) => {
+        const { renews } = this.options
+        const proofIds = renews ? [PROOF_ID, PRIOR_PROOF_ID] : [PROOF_ID]
+        const proof = { type: PROOF_STATEMENT_TYPE, proofIds }
+        const proved = await attachProof(msg, keySigner(this.agentContext, this.key), { ...proof, id: PROOF_ID })
+        if (!renews) return proved
+        return attachProof(proved, keySigner(this.agentContext, renews), { ...proof, id: PRIOR_PROOF_ID })
+      }
     )
   }
 
@@ -421,6 +447,8 @@ export class CertEnrollment {
       rootFingerprint,
       caDid,
       issuedAt: new Date().toISOString(),
+      ...(this.options.renews ? { renews: this.options.renews.serial } : {}),
+      ...(this.options.keepConnection ? { connectionId: this.connection.id } : {}),
     }
     // Stored before the ack: once the CA has the ack, the wallet must not lose the certificate
     await saveCawgCertificate(this.agentContext, certificate)
@@ -428,6 +456,79 @@ export class CertEnrollment {
     await this.send({ type: CERT_ENROLL_TYPES.ack, thid: this.threadId, body: { serial: certificate.serial } })
     return { step: 'issued', certificate }
   }
+}
+
+/** Signs with a key in the wallet's key store. */
+function keySigner(agentContext: AgentContext, key: { keyId: string; didKey: string }): ProofSigner {
+  const kms = agentContext.dependencyManager.resolve(Kms.KeyManagementApi)
+  const expectedPublicJwk = ed25519Jwk(key.didKey)
+  return {
+    kid: didKeyMethod(key.didKey),
+    sign: async (data) => (await kms.sign({ keyId: key.keyId, algorithm: 'EdDSA', data, expectedPublicJwk })).signature,
+  }
+}
+
+/**
+ * Revokes a certificate of this wallet: a `revoke` signed by its key, to the CA of `invitationUrl`, and the CA's ack that
+ * it published it. Tell the person first that every grant made with the certificate stops working. Look at `revoked.status`
+ * in the result: only `revoked` means that the CA's CRL says so, which is what others check.
+ */
+export async function revokeCertificate(
+  agentContext: AgentContext,
+  certificate: CawgCertificate,
+  options: { invitationUrl: string; reason?: RevocationReason }
+): Promise<CawgCertificate> {
+  // Asked again as long as the CRL does not say it
+  if (certificate.revoked?.status === 'revoked') return certificate
+  const deps = agentContext.dependencyManager
+  const { outOfBandRecord, connectionRecord } = await deps
+    .resolve(DidCommOutOfBandApi)
+    .receiveInvitationFromUrl(options.invitationUrl, { label: 'Wallet' })
+  const module = deps.resolve(CertEnrollModule)
+  const { reason } = options
+  try {
+    if (!isCertEnrollInvitation(outOfBandRecord.outOfBandInvitation.goalCode)) {
+      throw new CertEnrollError('This invitation is not for certificate enrollment')
+    }
+    if (!connectionRecord) throw new CertEnrollError('Could not connect to the certificate authority')
+    const expires_time = Math.floor(Date.now() / 1000) + REVOKE_SECONDS
+    const body = { serial: certificate.serial, ...(reason ? { reason } : {}) }
+    // Credo would add `pthid` to a connection's first message itself, but only after the proof, which covers it
+    const invitation = outOfBandRecord.outOfBandInvitation.v2Invitation ?? outOfBandRecord.outOfBandInvitation
+    const revoke = { type: CERT_ENROLL_TYPES.revoke, pthid: invitation.id, expires_time, body }
+    const sent = await module.send(agentContext, connectionRecord, revoke, (msg) =>
+      attachProof(msg, keySigner(agentContext, certificate), { type: PROOF_STATEMENT_TYPE, id: PROOF_ID })
+    )
+    const until = Date.now() + CERT_ENROLL_REPLY_MS
+    for (;;) {
+      const received = await module.next(connectionRecord.id, Math.max(0, until - Date.now()))
+      if (received.kind === 'problem') throw unexpected(received, 'an ack')
+      if (received.message.threadId !== sent.id) continue
+      if (received.kind !== 'ack') throw unexpected(received, 'an ack')
+      try {
+        received.message.checkTimes({ deadline: expires_time })
+        received.message.checkShape({ body: ['serial'] })
+      } catch (error) {
+        throw new CertEnrollError(`The certificate authority sent a message this wallet refuses: ${(error as Error).message}`)
+      }
+      if (received.message.body.serial !== certificate.serial) {
+        throw new CertEnrollError('The certificate authority’s ack is for another certificate')
+      }
+      break
+    }
+  } finally {
+    if (connectionRecord) {
+      module.close(connectionRecord.id)
+      await deps.resolve(DidCommConnectionsApi).deleteById(connectionRecord.id).catch(() => undefined)
+    }
+    await deps.resolve(DidCommOutOfBandApi).deleteById(outOfBandRecord.id).catch(() => undefined)
+  }
+  // An ack proves nothing about who sent it: the CRL does
+  const chain = pemCertificates(certificate.chainPem)
+  const status = await module.trust(agentContext).certificateStatus(chain).catch(() => 'unknown' as const)
+  const revoked = { by: 'wallet' as const, at: new Date().toISOString(), reason, status }
+  const change = (c: CawgCertificate): CawgCertificate => ({ ...c, revoked })
+  return (await updateCawgCertificate(agentContext, certificate.didKey, change)) ?? change(certificate)
 }
 
 const problemOf = (error: MessageError) =>

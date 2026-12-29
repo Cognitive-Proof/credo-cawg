@@ -14,6 +14,7 @@ import {
 import { AsnConvert } from '@peculiar/asn1-schema'
 import { Certificate, CertificatePolicies } from '@peculiar/asn1-x509'
 
+import type { StatusDecision } from '../common/trust.js'
 import { EKU_DOCUMENT_SIGNING, EKU_EMAIL_PROTECTION } from './protocol.js'
 
 /** A CAWG certificate the wallet holds, kept as a generic record. */
@@ -35,6 +36,20 @@ export interface CawgCertificate {
   caDid?: string
   /** When the wallet accepted it (ISO 8601). */
   issuedAt: string
+  /** The serial of the certificate it renewed. That one stays valid, and grants made with it still need it. */
+  renews?: string
+  /** The connection it was issued on, when the wallet kept that to hear from the CA (`keepConnection`). */
+  connectionId?: string
+  /** Once revoked, the wallet no longer answers with it. */
+  revoked?: CertificateRevocation
+}
+
+export interface CertificateRevocation {
+  by: 'wallet' | 'ca'
+  at: string
+  reason?: string
+  /** What the CA's CRL said then. The CRL is what others go by: anything but `revoked` means that they may not know yet. */
+  status: StatusDecision
 }
 
 export const CAWG_CERTIFICATE_RECORD_TYPE = 'cawg-certificate'
@@ -163,4 +178,20 @@ export async function findCawgCertificates(agentContext: AgentContext): Promise<
     .resolve(GenericRecordsApi)
     .findAllByQuery({ type: CAWG_CERTIFICATE_RECORD_TYPE })
   return records.map((r) => r.content as unknown as CawgCertificate)
+}
+
+/** Applies `change` to the stored certificate for the key `didKey`; returns the result, or undefined if there is none. */
+export async function updateCawgCertificate(
+  agentContext: AgentContext,
+  didKey: string,
+  change: (certificate: CawgCertificate) => CawgCertificate
+): Promise<CawgCertificate | undefined> {
+  const api = agentContext.dependencyManager.resolve(GenericRecordsApi)
+  const records = await api.findAllByQuery({ type: CAWG_CERTIFICATE_RECORD_TYPE })
+  const record = records.find((r) => (r.content as unknown as CawgCertificate).didKey === didKey)
+  if (!record) return undefined
+  const updated = change(record.content as unknown as CawgCertificate)
+  record.content = { ...updated } as unknown as typeof record.content
+  await api.update(record)
+  return updated
 }
