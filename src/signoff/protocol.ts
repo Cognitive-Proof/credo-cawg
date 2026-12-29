@@ -2,6 +2,7 @@
 import { TypedArrayEncoder } from '@credo-ts/core'
 
 import type { StatusEntry } from '../common/trust.js'
+import type { ZcapRequest } from './zcap.js'
 
 export const SIGNOFF_PIURI = 'https://cawg.io/protocols/cawg-signoff/1.0'
 export const SIGNOFF_TYPES = {
@@ -37,6 +38,9 @@ export const SignoffProblem = {
   delegationRevoked: 'e.p.msg.cawg-signoff.delegation-revoked',
   /** Nothing current says whether a certificate or credential is still good. */
   statusUnavailable: 'e.p.msg.cawg-signoff.status-unavailable',
+  /** `withdraw`: the consent has no status entry, or its issuer could not publish the revocation. */
+  revocationUnavailable: 'e.p.msg.cawg-signoff.revocation-unavailable',
+  revocationFailed: 'e.p.msg.cawg-signoff.revocation-failed',
   outOfScope: 'e.p.msg.cawg-signoff.out-of-scope',
   payloadMismatch: 'e.p.msg.cawg-signoff.payload-mismatch',
   /** The identity assertion returned in `ack` is not what the wallet signed. */
@@ -50,7 +54,14 @@ export const SignoffProblem = {
   signingFailed: 'e.p.me.cawg-signoff.signing-failed',
 } as const
 
-export type SignoffMode = 'direct' | 'delegate' | 'delegated' | 'accept'
+export type SignoffMode = 'direct' | 'delegate' | 'delegated' | 'accept' | 'identify' | 'cosign'
+
+/**
+ * Requests that an app has to be able to show before the wallet takes them (`CawgSignoffModule`'s `accept` option), since
+ * they ask for something other than a sign-off or a delegation credential:
+ * `identify` (who the person is), `cosign` (consent credentials) and `zcap` (a `delegate` request for a capability).
+ */
+export type SignoffExtra = 'identify' | 'cosign' | 'zcap'
 
 export const MAX_DELEGATION_DAYS = 31
 export const MAX_THUMBNAIL_BYTES = 256 * 1024
@@ -60,6 +71,9 @@ export const DELEGATION_CONTEXT = 'https://cawg.io/delegation/v1'
 export const STATUS_CONTEXT = 'https://cawg.io/delegation/status/v3'
 export const DELEGATION_CONTEXTS = ['https://www.w3.org/ns/credentials/v2', DELEGATION_CONTEXT, STATUS_CONTEXT]
 export const DELEGATION_LABEL = 'cawg.delegation'
+export const CONSENT_TYPE = 'CawgConsentCredential'
+/** The most credentials the wallet takes in one `cosign` request. */
+export const MAX_COSIGN_CREDENTIALS = 50
 export const CONSENT_LABEL = 'cawg.consent'
 export const REGISTRY_LABEL = 'cawg.registry'
 export const DELEGATION_EVIDENCE = 'DelegationEvidence'
@@ -72,6 +86,8 @@ export interface AssetInfo {
   sha256: string
   thumbnail: string
   active_manifest?: string
+  /** `cosign`: the hard binding the finished file is expected to have, as in the credentials. */
+  binding?: { bindingType: string; alg: string; hash: string }
 }
 
 /** What a delegation allows: one domain and production, a set of uses. */
@@ -117,11 +133,18 @@ export interface SignoffRequest {
   /** `#consent` when a consent credential is attached. */
   consentRef?: string
   delegationRequest?: DelegationRequest
+  /** `delegate`, for a capability instead of a credential. `delegationRequest` is then absent. */
+  zcap?: ZcapRequest
+  /** `identify`, `cosign`, `zcap`: identity cards that may answer. This wallet answers with a certificate. */
+  cards?: { issuer: string; type: string }[]
+  /** `cosign`: the consent credentials to sign, and the private agreement of each that has one. Show them all. */
+  credentials?: Json[]
+  agreements?: ({ salt: string; agreement: unknown } | undefined)[]
   /** `base64` is standard base64, for a `data:` URL. */
   thumbnail?: { mediaType: string; base64: string }
   consent?: Json
   agreement?: { salt: string; agreement: unknown }
-  /** `direct`: the key that must answer. */
+  /** The key that must answer. */
   signerKey?: string
   /** `delegated`: the delegation credential the agent signs under. `accept`: the one it is asked to countersign. */
   delegation?: Json

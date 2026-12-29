@@ -1,10 +1,12 @@
 // The offline exchange vectors of the CAWG DIDComm protocols, draft revision 3 (did-com-o-tron/docs/protocols:
 // revision-3-vectors and revision-3-fixture.json), through this package's own checks.
-import { type Agent, X509Certificate } from '@credo-ts/core'
+import { type Agent, TypedArrayEncoder, X509Certificate } from '@credo-ts/core'
 import type { DidCommConnectionRecord, DidCommV2PlaintextMessage } from '@credo-ts/didcomm'
+import { createPublicKey, verify as verifyEd25519 } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 
 import {
+  addProof,
   type CawgCertificate,
   CawgSignoff,
   CawgSignoffModule,
@@ -14,8 +16,10 @@ import {
   checkIssueBody,
   checkRequest,
   checkRequestMessage,
+  type DidKeySigner,
   didKeyMethod,
   ed25519Jwk,
+  issueZcap,
   type JsonObject,
   keyFingerprint,
   pemCertificates,
@@ -29,6 +33,7 @@ import {
   type Trust,
   verifyDidWebProof,
   verifyProof,
+  verifyProofs,
 } from '../src/index.js'
 import { makeAgent, mockFetch } from './agents.js'
 
@@ -75,7 +80,10 @@ function answerer(answer: ReceivedMessage) {
   return { chain, emails, didKey: answer.text('signer_key')!, rootFingerprint }
 }
 
-/** Each request in a mode this package takes: its file, its id and the id of the wallet's answer. */
+/** What the app says it can show. */
+const ACCEPT = ['identify', 'cosign', 'zcap'] as const
+
+/** Each request this package takes: its file, its id and the id of the wallet's answer, unless that shows an identity card. */
 const REQUESTS = [
   ['direct-preview', 'direct-preview', 'direct-preview-consent'],
   ['direct-asset', 'direct-asset', 'direct-asset-consent'],
@@ -84,21 +92,28 @@ const REQUESTS = [
   ['delegated', 'delegated', 'delegated-consent'],
   ['remote', 'remote', 'remote-grant'],
   ['remote', 'accept', 'accept-acceptance'],
+  ['identify', 'identify', undefined],
+  ['cosign-issuer', 'cosign-issuer', 'cosign-issuer-consent'],
+  ['cosign-participant', 'cosign-participant', undefined],
+  ['zcap-public', 'zcap-public', 'zcap-public-grant'],
+  ['zcap-pseudonymous', 'zcap-pseudonymous', 'zcap-pseudonymous-grant'],
 ] as const
 
 describe('each request', () => {
   const check = async (message: ReceivedMessage, self: ReturnType<typeof answerer>) => {
-    await checkRequestMessage(agent.context, message, trust)
+    await checkRequestMessage(agent.context, message, trust, Date.now(), ACCEPT)
     await checkRequest(agent.context, readRequest(message), self, { invitationId: `${message.id}-invitation`, trust })
   }
 
   test.each(REQUESTS)('%s: %s passes, and the answer’s proof verifies', async (file, id, answerId) => {
     const vector = load(file)
-    const answer = byId(vector, answerId)
-    const self = answerer(answer)
+    const answer = answerId && byId(vector, answerId)
+    const self = answerer(answer ?? byId(load('direct-all'), 'direct-all-consent'))
     await expect(check(byId(vector, id), self)).resolves.toBeUndefined()
+    if (!answer) return
     const key = { kid: didKeyMethod(self.didKey), x: ed25519Jwk(self.didKey).x }
-    const proof = { type: SIGNOFF_PROOF_TYPE, id: 'proof' }
+    const proofIds = id === 'zcap-pseudonymous' ? ['proof', 'principal-proof'] : ['proof']
+    const proof = { type: SIGNOFF_PROOF_TYPE, id: 'proof', proofIds }
     await expect(verifyProof(agent.context, answer.plaintext, key, proof)).resolves.toBe(true)
   })
 
@@ -138,7 +153,7 @@ describe('each request', () => {
     await expect(at(1_799_999_939)).rejects.toMatchObject({ kind: 'malformed' })
   })
 
-  test.each(['identify', 'zcap-public'])('%s, which this package does not do, is refused as unsupported', async (file) => {
+  test.each(['identify', 'cosign-issuer', 'zcap-public'])('%s is refused as unsupported unless the app can show it', async (file) => {
     await expect(checkRequestMessage(agent.context, byId(load(file), file), trust)).rejects.toMatchObject({
       code: SignoffProblem.unsupportedMode,
     })
@@ -216,6 +231,65 @@ describe('the wallet’s side of an exchange', () => {
     ])
     expect(extra.outcome).toMatchObject({ code: SignoffProblem.payloadMismatch, refused: true })
   })
+})
+
+/** A signer that has a signature already, and says whether it is one for what it is asked to sign. */
+function signedBefore(didKey: string, proofValue: string): DidKeySigner {
+  const signature = TypedArrayEncoder.fromBase58(proofValue.slice(1))
+  const key = createPublicKey({ key: { ...ed25519Jwk(didKey) } as never, format: 'jwk' })
+  const sign = async (data: Uint8Array) => {
+    if (!verifyEd25519(null, data, key, signature)) throw new Error('these are not the bytes that were signed')
+    return new Uint8Array(signature)
+  }
+  return { didKey, kid: didKeyMethod(didKey), sign }
+}
+
+test.each(['zcap-public', 'zcap-pseudonymous'])('%s: the capability is the same, to the byte', async (name) => {
+  const vector = load(name)
+  const { zcap } = readRequest(byId(vector, name))
+  const grant = byId(vector, `${name}-grant`)
+  const expected = grant.json<JsonObject & { id: string; proof: { created: string; proofValue: string } }>('delegation')!
+  const principal = signedBefore(grant.text('principal_key')!, expected.proof.proofValue)
+  const { id, proof } = expected
+  await expect(issueZcap(zcap!, principal, { id, created: proof.created })).resolves.toEqual(expected)
+  const other = { ...zcap!, delegate_name: 'Somebody else' }
+  await expect(issueZcap(other, principal, { id, created: proof.created })).rejects.toThrow('not the bytes')
+})
+
+test.each([
+  ['cosign-issuer', 0],
+  ['cosign-participant', 1],
+])('%s: the credential gets the same proof, to the byte', async (name, index) => {
+  const vector = load(name)
+  const [credential] = readRequest(byId(vector, name)).credentials!
+  const expected = byId(vector, `${name}-consent`).json<JsonObject & { proof: JsonObject[] }>('credential-0')!
+  const { created, proofValue, signerIdentity } = expected.proof[index] as Record<string, never>
+  const signer = signedBefore(byId(vector, `${name}-consent`).text('signer_key')!, proofValue)
+  const signed = await addProof(credential, signer, created, signerIdentity ? { signerIdentity } : {})
+  expect(signed).toEqual(expected)
+  expect((await verifyProofs(agent.context, signed)).map((p) => p.valid)).toEqual(expected.proof.map(() => true))
+})
+
+test('renewal: both keys sign the response, over the same statement', async () => {
+  const response = byId(load('renewal'), 'renewal-response')
+  const proofIds = ['proof', 'prior-proof']
+  const verify = (did: string, id: string, message = response.plaintext) =>
+    verifyProof(agent.context, message, { kid: didKeyMethod(did), x: ed25519Jwk(did).x }, { type: PROOF_STATEMENT_TYPE, id, proofIds })
+  const newKey = byId(load('renewal'), 'renewal').text('key')!
+  const oldKey = load<{ stored: { authorized_key: string } }>('cert-revoke').stored.authorized_key
+  await expect(verify(newKey, 'proof')).resolves.toBe(true)
+  await expect(verify(oldKey, 'prior-proof')).resolves.toBe(true)
+  await expect(verify(newKey, 'prior-proof')).resolves.toBe(false)
+})
+
+test.each([
+  ['cert-revoke', PROOF_STATEMENT_TYPE],
+  ['withdraw', SIGNOFF_PROOF_TYPE],
+])('%s is signed by the key it is for', async (name, type) => {
+  const { stored, ...vector } = load<Vector & { stored: { authorized_key: string } }>(name)
+  const did = stored.authorized_key
+  const key = { kid: didKeyMethod(did), x: ed25519Jwk(did).x }
+  await expect(verifyProof(agent.context, byId(vector as Vector, name).plaintext, key, { type, id: 'proof' })).resolves.toBe(true)
 })
 
 test('remote: the acks carry the grant with the agent’s proof added, and nothing else will do', async () => {

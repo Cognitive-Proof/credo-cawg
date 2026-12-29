@@ -6,11 +6,12 @@ earlier drafts, and versions of this package before 0.4.0, can't talk to.
 
 - **CAWG Certificate Enrollment 1.0**: the wallet makes an Ed25519 key, proves it holds it, and gets an X.509
   certificate from a CAWG certificate authority. It can answer with an emailed code or by having the person confirm
-  the key's fingerprint on the CA's website.
+  the key's fingerprint on the CA's website. It can renew that certificate and revoke it.
 - **CAWG Sign-off 1.0**: with that certificate, a person signs off on an asset (`direct`), grants an agent the right to
   sign for them (`delegate`), or the wallet becomes that agent (`accept`) and signs as it
-  (`delegated`). A service can also use it to ask for a
-  `direct` sign-off.
+  (`delegated`). An app that has screens for them can also have the person show who they are (`identify`), sign
+  consent credentials for a file (`cosign`), and let an agent sign for them with a ZCAP. A service can also use it to ask
+  for a `direct` sign-off.
 
 It has no screens. It works in React Native and in Node: keys and signatures go through the agent's own key manager, and
 certificates, grants and signed assets are kept in its generic records. The specifications are in
@@ -21,12 +22,13 @@ showing or storing anything beyond the records above. These are drafts, so expec
 
 Of revision 3 itself, this package does not do:
 
-- certificate renewal and revocation (by the wallet, or the CA's notice), and the `presentation` and `did-web` proofings;
-- the `identify` and `cosign` modes, ZCAP delegations and `withdraw`: a request for one is refused as `unsupported-mode`;
+- the `presentation` and `did-web` proofings;
+- identity cards: it answers `identify`, `cosign` and ZCAP requests with a certificate only, and refuses one that only
+  takes cards. `request.cards` says which cards the requester takes;
 - the assurance levels above `preview`: the wallet checks what it signs, but not the asset file itself, so
   `signoff.assurance` is always `preview`, and the wallet must say so;
 - recovery: messages are not sent again after a lost connection or a restart, except that a repeated `sign-request` within
-  the exchange gets the same answer. A grant is kept while its agent has yet to accept it.
+  the exchange gets the same answer, and a ZCAP `grant` that wasn't confirmed goes out again when the agent starts.
 
 ## Add it to an agent
 
@@ -85,6 +87,23 @@ If the email names another CA or fingerprint, somebody else may be asking for a 
 The issued chain is checked (the key, the email, the validity, the root) before it is acknowledged and stored; a chain
 that fails is refused.
 
+### Renew and revoke
+
+```ts
+// The same call, with an invitation of the same CA. The CA usually asks for nothing: the first step is then `issued`
+const { enrollment, step } = await CertEnrollment.start(agent.context, { invitationUrl, email, acceptedRoots, renews: certificate })
+
+const revoked = await revokeCertificate(agent.context, certificate, { invitationUrl, reason: 'keyCompromise' })
+revoked.revoked?.status // 'revoked' once the CA's CRL says so, which is what others check
+```
+
+A renewed certificate has a new key. The old one stays valid, and the wallet keeps its key: grants made with it are revoked
+with it, and end with it. Before revoking a certificate, tell the person that all its grants stop working. The wallet no
+longer answers with a certificate that has `revoked`, and otherwise with the newest that fits.
+
+To hear when the CA revokes a certificate, start with `keepConnection: true`: the connection to the CA then stays, as one
+the app must not show as a contact, and the agent emits `CAWG_CERTIFICATE_REVOKED_EVENT`.
+
 ## Sign off
 
 ```ts
@@ -110,9 +129,34 @@ the agent emits `SIGNOFF_GRANT_CHANGED_EVENT` when one is
 accepted, refused, used or revoked. `findSignedAssets(context)` lists what the
 wallet signed.
 
+`findConsents(context)` lists the consents the person gave, and `withdrawConsent(context, consentId)` has the requester
+revoke one.
+
 When the request announces a `cawg.registry` assertion, show the URLs in it: `registryUrls(assertion.content)`. The wallet
 refuses a request that announces one without its content, and before it signs it checks that the assertion's bytes hash to
 what it is signing and say what the person was shown.
+
+### Identify, cosign and ZCAP
+
+These ask for something other than a sign-off, so the wallet refuses them as `unsupported-mode` until the app says it has
+screens for them:
+
+```ts
+new CawgSignoffModule({ accept: ['identify', 'cosign', 'zcap'] })
+```
+
+- **`identify`**: say that `signoff.requester` learns the certificate's email and key. Ends as `identified`.
+- **`cosign`**: show every one of `request.credentials`, with its private `request.agreements[n]`. `cosignsAsIssuer(request)`
+  tells whether the person asks for these consents or gives them. The binding in them is not checked against the picture
+  shown: say so. Ends as `cosigned`.
+- **`zcap`** (a `delegate` request with `request.zcap`): show the agent's name (which nobody checked), kind, roles and end
+  date, and ask whether files may say who the person is. `signoff.principal('public' | 'pseudonymous')` gives what they
+  would say. Then `signoff.approve(onStep, { attribution })`; without a choice it is `public`. It ends as `zcap-granted`,
+  with the `delegationUrl` for the agent, or as `zcap-pending` when the service didn't confirm it: it may exist, so show it.
+  `findZcapGrants` lists them, `revokeGrant` revokes one, and `SIGNOFF_ZCAP_GRANT_CHANGED_EVENT` tells of changes.
+
+With `pseudonymous`, files name a key made for that grant alone, which is deleted once it has signed. The service still
+learns who the person is, and files signed under the same grant can be linked.
 
 ## Ask for a sign-off
 
@@ -161,6 +205,13 @@ document and refuses a request it can't verify.
 An exchange is kept in memory, and its messages go over the WebSocket the wallet opened, so it runs in one process from
 start to end. The wallet's certificate is checked (its root, validity, revocation, key and usage) and so is every
 signature; validating the finished file is the service's.
+
+## Since 0.4.0
+
+- New: renewal, revocation, `identify`, `cosign`, ZCAP grants and `withdraw`, as above. `SignoffMode` and `SignoffOutcome`
+  have more members, so a `switch` over them that must be complete needs more cases.
+- The proofs this package puts on credentials now repeat the credential's `@context`, as `eddsa-jcs-2022` has it. Before, a
+  verifier that goes by the proof's own context could refuse them.
 
 ## From 0.3 to 0.4
 

@@ -2,7 +2,7 @@
 // hashData = SHA-256(JCS(proofConfig)) || SHA-256(JCS(unsecured document)).
 import { type AgentContext, Hasher, TypedArrayEncoder } from '@credo-ts/core'
 
-import { jcs } from './jcs.js'
+import { jcs, sameJson } from './jcs.js'
 import type { JsonObject } from './messages.js'
 import { verifyWithKey } from './proof.js'
 
@@ -41,7 +41,9 @@ export async function verifyProofsWith(
       const signer = verificationMethod.split('#')[0]
       const value = String(p.proofValue ?? '')
       const known = p.type === 'DataIntegrityProof' && p.cryptosuite === 'eddsa-jcs-2022' && p.proofPurpose === 'assertionMethod'
-      if (!known || !value.startsWith('z')) return { signer, valid: false }
+      // What the proof says its contexts are is not signed when they are not the document's (see hashData)
+      const sameContext = p['@context'] === undefined || sameJson(p['@context'], doc['@context'])
+      if (!known || !sameContext || !value.startsWith('z')) return { signer, valid: false }
       try {
         const x = keyOf(verificationMethod)
         const signature = TypedArrayEncoder.fromBase58(value.slice(1))

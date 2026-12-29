@@ -94,7 +94,8 @@ export async function checkSignerChain(
     didKey,
     publicKey: TypedArrayEncoder.fromBase64Url(x),
     chain,
-    emails: leaf.subjectAlternativeNames.filter((n) => n.type === 'email').map((n) => n.value),
+    // Copied: Credo's list is a class of its own, and so is what its `filter` makes
+    emails: [...leaf.subjectAlternativeNames].filter((n) => n.type === 'email').map((n) => n.value),
     subject: leaf.subject,
   }
 }

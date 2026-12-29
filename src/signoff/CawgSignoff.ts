@@ -10,8 +10,20 @@
 //   a signed `acceptance`, and finish on the `ack`.
 // - `delegated` (the wallet is the agent): check that the relayed delegation is one this wallet accepted, valid, not
 //   revoked and covering the use; cosign consent within it, and sign.
-import { type AgentContext, TypedArrayEncoder } from '@credo-ts/core'
-import { DidCommConnectionService, type DidCommConnectionRecord, DidCommOutOfBandApi } from '@credo-ts/didcomm'
+//
+// And, in an app that says it can show them (`CawgSignoffModule`'s `accept`):
+//
+// - `identify` (the person shows who they are): answer with a signed `consent` that has the X.509 chain.
+// - `cosign` (consent credentials for a file that is finished later): check them, and answer with each signed.
+// - `delegate` with a ZCAP (a delegation service will sign for the person): sign the capability with the certificate's
+//   key, or with one made for it when files must not say who the person is.
+import { type AgentContext, Kms, TypedArrayEncoder } from '@credo-ts/core'
+import {
+  DidCommConnectionService,
+  type DidCommConnectionRecord,
+  DidCommOutOfBandApi,
+  type DidCommV2PlaintextMessage,
+} from '@credo-ts/didcomm'
 
 import { type CawgCertificate, findCawgCertificates, pemCertificates } from '../cert-enroll/certificates.js'
 import { PROBLEM_REPORT_TYPE } from '../cert-enroll/protocol.js'
@@ -32,9 +44,12 @@ import {
   REQUEST_SHAPES,
   requireActive,
   type SignoffIdentity,
+  ZCAP_REQUEST_SHAPE,
 } from './checks.js'
+import { findConsent, type GivenConsent, saveConsent } from './consents.js'
+import { cosignsAsIssuer } from './cosign.js'
 import { addProof, type DidKeySigner, walletKeySigner } from './credentials.js'
-import { findGrant, saveGrant, type SignoffGrant, updateGrant } from './grants.js'
+import { type AnyGrant, findAnyGrant, saveGrant, type SignoffGrant, updateGrant, type ZcapGrant } from './grants.js'
 import {
   type AnnouncedAssertion,
   type AssetInfo,
@@ -44,6 +59,7 @@ import {
   SIGNOFF_GOAL_CODES,
   SIGNOFF_PROOF_TYPE,
   SIGNOFF_TYPES,
+  type SignoffExtra,
   type SignoffMode,
   type SignoffRequest,
   SignoffProblem,
@@ -52,6 +68,7 @@ import { checkAssertion, checkReference } from './checkedAssertions.js'
 import { SignoffRefusal } from './refusal.js'
 import { checkSigStructure, confirmIdentityAssertion, decodeSigStructure, type SignerPayloadInfo } from './sigStructure.js'
 import { saveSignedAsset, type SignedAsset } from './signed.js'
+import { type Attribution, createPrincipalKey, issueZcap, type ZcapRequest } from './zcap.js'
 
 /** How long the wallet waits for the `request` after accepting the invitation. */
 export const SIGNOFF_REQUEST_MS = 60_000
@@ -72,6 +89,15 @@ export type SignoffOutcome =
   | { status: 'pending'; grant: SignoffGrant }
   /** This wallet is now the agent: the countersigned delegation. */
   | { status: 'accepted'; grantId: string; credential: Json }
+  /** `identify`: the requester knows whose certificate this is. */
+  | { status: 'identified' }
+  /** `cosign`: the credentials with this wallet's proof. */
+  | { status: 'cosigned'; credentials: Json[] }
+  /** `delegate` with a ZCAP: the service has it. Give the agent `grant.delegationUrl`. */
+  | { status: 'zcap-granted'; grant: ZcapGrant }
+  /** The service has not confirmed the capability, so it may exist: show it, and let the person revoke it. It is sent again
+   *  when the agent restarts. SIGNOFF_ZCAP_GRANT_CHANGED_EVENT tells when it is confirmed. */
+  | { status: 'zcap-pending'; grant: ZcapGrant }
   | { status: 'declined' }
 
 /** The exchange ended without the outcome: the wallet refused (`refused`), or the requester reported a problem. */
@@ -94,6 +120,9 @@ export function readRequest(message: ReceivedMessage): SignoffRequest {
   const thumbBytes = message.bytes('thumb')
   const chain = message.json('principal_x5c')
   const list = <T>(value: unknown) => (Array.isArray(value) ? (value as T[]) : [])
+  const zcap = isZcapBody(body) ? (body.delegation as unknown as ZcapRequest) : undefined
+  const credentials: Json[] = []
+  for (let vc; (vc = message.json<Json>(`credential-${credentials.length}`)) !== undefined; ) credentials.push(vc)
   return {
     id: message.id,
     parentThreadId: message.parentThreadId,
@@ -107,7 +136,11 @@ export function readRequest(message: ReceivedMessage): SignoffRequest {
     role: list<string>(body.role),
     x509: body.x509 as SignoffRequest['x509'],
     consentRef: body.consent === undefined ? undefined : String(body.consent),
-    delegationRequest: body.delegation as DelegationRequest | undefined,
+    delegationRequest: zcap ? undefined : (body.delegation as DelegationRequest | undefined),
+    zcap,
+    cards: body.cards as SignoffRequest['cards'],
+    credentials: credentials.length ? credentials : undefined,
+    agreements: credentials.length ? credentials.map((_, n) => message.json(`agreement-${n}`)) : undefined,
     thumbnail: thumbBytes
       ? { mediaType: thumb?.media_type ?? 'image/jpeg', base64: TypedArrayEncoder.toBase64(thumbBytes) }
       : undefined,
@@ -122,19 +155,27 @@ export function readRequest(message: ReceivedMessage): SignoffRequest {
   }
 }
 
-/** The certificate to answer `request` with: in date, under a root the requester accepts; in `delegated` mode, the
- *  one for the delegation's agent key; with consent in `direct` mode, the one naming the consent's subject. */
+const isZcapBody = (body: Json) => body.mode === 'delegate' && isObject(body.delegation) && body.delegation.format !== undefined
+
+/** The certificate to answer `request` with: in date, not revoked, under a root the requester accepts; in `delegated`
+ *  mode, the one for the delegation's agent key; with consent, the one naming the consent's subject; to ask for consent
+ *  (`cosign`), the one for the consent's issuer. The newest, when more than one will do. */
 export function chooseCertificate(request: SignoffRequest, certificates: CawgCertificate[], now = Date.now()) {
   const accepted = request.x509?.accepted_roots ?? []
-  const usable = certificates.filter((c) => Date.parse(c.notAfter) > now && accepted.includes(c.rootFingerprint))
+  const usable = certificates
+    .filter((c) => !c.revoked && Date.parse(c.notAfter) > now && accepted.includes(c.rootFingerprint))
+    .sort((a, b) => Date.parse(b.issuedAt) - Date.parse(a.issuedAt))
   if (request.signerKey) return usable.find((c) => c.didKey === request.signerKey)
   if (request.mode === 'delegated' || request.mode === 'accept') {
     const agentKey = (request.delegation?.credentialSubject as Json | undefined)?.id ?? request.delegationRequest?.agent
     return usable.find((c) => c.didKey === agentKey)
   }
-  const subject = String((request.consent?.credentialSubject as Json | undefined)?.id ?? '').toLowerCase()
-  if (request.mode === 'direct' && subject) {
-    return usable.find((c) => `mailto:${c.email}`.toLowerCase() === subject) ?? usable[0]
+  const consent = request.mode === 'cosign' ? request.credentials?.[0] : request.consent
+  if (request.mode === 'cosign' && cosignsAsIssuer(request)) return usable.find((c) => c.didKey === consent?.issuer) ?? usable[0]
+  const subject = String((consent?.credentialSubject as Json | undefined)?.id ?? '')
+  if ((request.mode === 'direct' || request.mode === 'cosign') && subject) {
+    const named = (c: CawgCertificate) => c.didKey === subject || `mailto:${c.email}`.toLowerCase() === subject.toLowerCase()
+    return usable.find(named) ?? usable[0]
   }
   return usable[0]
 }
@@ -142,6 +183,8 @@ export function chooseCertificate(request: SignoffRequest, certificates: CawgCer
 export class CawgSignoff {
   private finished = false
   private answered = false
+  /** A pseudonymous grant's own key, made to be shown, and gone when the exchange ends. */
+  private principalKey?: ReturnType<typeof createPrincipalKey>
   /** What this wallet signed, to confirm the identity assertion returned in `ack`. */
   private signedPayload?: { info: SignerPayloadInfo; signature: Uint8Array; request: ReceivedMessage; answer: Json }
 
@@ -181,9 +224,22 @@ export class CawgSignoff {
 
   /** `delegate`: when the grant stops working, which is the certificate's end if that comes first. Show this date. */
   public get grantUsableUntil(): string | undefined {
-    const until = this.request.delegationRequest?.valid_until
+    const until = this.request.delegationRequest?.valid_until ?? this.request.zcap?.valid_until
     if (this.mode !== 'delegate' || !until) return undefined
     return Date.parse(this.certificate.notAfter) < Date.parse(until) ? this.certificate.notAfter : until
+  }
+
+  /**
+   * `delegate` with a ZCAP: who the files will say let the agent sign. Show it before the person chooses. `public`: the
+   * certificate, with its email and key. `pseudonymous`: a key that nothing else has; the service still learns who the
+   * person is, and files signed under the same grant can be linked.
+   */
+  public async principal(attribution: Attribution): Promise<{ didKey: string; email?: string }> {
+    if (!this.request.zcap) throw new SignoffError('This request is not for a capability')
+    if (attribution === 'public') return { didKey: this.certificate.didKey, email: this.certificate.email }
+    if (this.answered || this.finished) throw new SignoffError('This request was already answered')
+    this.principalKey ??= createPrincipalKey(this.agentContext)
+    return { didKey: (await this.principalKey).signer.didKey }
   }
 
   private get deadline() {
@@ -235,7 +291,7 @@ export class CawgSignoff {
 
     let request: SignoffRequest
     try {
-      await checkRequestMessage(agentContext, message, trust)
+      await checkRequestMessage(agentContext, message, trust, Date.now(), module.options.accept)
       request = readRequest(message)
     } catch (error) {
       return refuse(asRefusal(error))
@@ -270,16 +326,25 @@ export class CawgSignoff {
     return new CawgSignoff(agentContext, connectionRecord, request, certificate)
   }
 
-  /** The person approved: sends `consent` (direct, delegated), `grant` (delegate) or `acceptance` (accept) and sees the
-   *  exchange through. */
-  public async approve(onStep?: (step: SignoffStep) => void): Promise<SignoffOutcome> {
+  /** The person approved: sends `consent` (direct, delegated, identify, cosign), `grant` (delegate) or `acceptance`
+   *  (accept) and sees the exchange through. `attribution` is the person's choice for a ZCAP; without one, files say who
+   *  they are, as a certificate is made for. */
+  public async approve(
+    onStep?: (step: SignoffStep) => void,
+    { attribution = 'public' }: { attribution?: Attribution } = {}
+  ): Promise<SignoffOutcome> {
     if (this.answered) throw new SignoffError('This request was already answered')
+    // Before `answered`: the key is made if the app didn't show it
+    if (this.request.zcap) await this.principal(attribution)
     this.answered = true
     try {
       if (Date.now() >= this.request.expiresAt) {
         return await this.refuse(SignoffProblem.expired, 'the request has expired')
       }
+      if (this.request.zcap) return await this.grantZcap(this.request.zcap, attribution, onStep)
       if (this.mode === 'delegate') return await this.grant(onStep)
+      if (this.mode === 'identify') return await this.identify(onStep)
+      if (this.mode === 'cosign') return await this.cosign(onStep)
       if (this.mode === 'accept') return await this.accept(onStep)
       return await this.consent(onStep)
     } finally {
@@ -313,6 +378,17 @@ export class CawgSignoff {
     if (this.finished) return
     this.finished = true
     this.module.close(this.connection.id)
+    this.forgetPrincipalKey()
+  }
+
+  private forgetPrincipalKey() {
+    const kms = this.agentContext.dependencyManager.resolve(Kms.KeyManagementApi)
+    this.principalKey
+      ?.then(({ keyId }) => kms.deleteKey({ keyId }))
+      .catch((error: unknown) => {
+        this.agentContext.config.logger.warn('CAWG Sign-off: could not delete the key of a pseudonymous grant', { error })
+      })
+    this.principalKey = undefined
   }
 
   private x5c() {
@@ -366,7 +442,7 @@ export class CawgSignoff {
       attachments.push({
         id: 'consent',
         media_type: 'application/vc',
-        data: { json: await addProof(this.request.consent, signer) },
+        data: { json: await this.giveConsent(this.request.consent) },
       })
     }
     await this.sendSigned(
@@ -389,6 +465,64 @@ export class CawgSignoff {
       } else if (received.kind === 'problem') {
         throw new SignoffError(`The requester reported a problem: ${received.comment}`, received.code)
       }
+    }
+  }
+
+  /** Signs a consent as the one who consents, and keeps it, before it is sent, so that the person can withdraw it. */
+  private async giveConsent(credential: Json, options?: Json): Promise<Json> {
+    const signed = await addProof(credential, this.signer, undefined, options)
+    // Without an id nobody can say which consent to withdraw
+    if (typeof signed.id !== 'string') return signed
+    await saveConsent(this.agentContext, {
+      consentId: signed.id,
+      requestId: this.request.id,
+      connectionId: this.connection.id,
+      requesterDid: this.request.requesterDid,
+      mode: this.mode as GivenConsent['mode'],
+      assurance: this.assurance,
+      credential: signed,
+      keyId: this.certificate.keyId,
+      didKey: this.certificate.didKey,
+      givenAt: new Date().toISOString(),
+    })
+    return signed
+  }
+
+  /** `identify`: the certificate, in a message signed by its key. */
+  private async identify(onStep?: (step: SignoffStep) => void): Promise<SignoffOutcome> {
+    await this.answerBriefly([], onStep)
+    return { status: 'identified' }
+  }
+
+  /** `cosign`: each credential with this wallet's proof. One who consents says in the proof who they are. */
+  private async cosign(onStep?: (step: SignoffStep) => void): Promise<SignoffOutcome> {
+    const asIssuer = cosignsAsIssuer(this.request)
+    const signerIdentity = { type: 'x509', x5c: this.x5c().data.json }
+    const credentials: Json[] = []
+    for (const credential of this.request.credentials ?? []) {
+      credentials.push(asIssuer ? await addProof(credential, this.signer) : await this.giveConsent(credential, { signerIdentity }))
+    }
+    const attachments = credentials.map((json, n) => ({ id: `credential-${n}`, media_type: 'application/vc', data: { json } }))
+    await this.answerBriefly(attachments, onStep)
+    return { status: 'cosigned', credentials }
+  }
+
+  /** A `consent` that is answered with an ack, without anything to sign in between. */
+  private async answerBriefly(attachments: unknown[], onStep?: (step: SignoffStep) => void) {
+    const body = { challenge: this.request.challenge, signer_key: this.certificate.didKey }
+    await this.sendSigned(SIGNOFF_TYPES.consent, body, [this.x5c(), ...attachments])
+    onStep?.('consent-sent')
+    for (;;) {
+      const received = await this.module.next(this.connection.id, SIGNOFF_ACK_MS)
+      if (received.kind === 'problem') {
+        throw new SignoffError(`The requester reported a problem: ${received.comment}`, received.code)
+      }
+      if (received.kind !== 'ack' || received.message.threadId !== this.request.id) continue
+      await this.check(received.message, { body: ['status'] })
+      if (received.message.body.status !== 'signed') {
+        await this.refuse(SignoffProblem.payloadMismatch, 'the ack does not say `signed`')
+      }
+      return
     }
   }
 
@@ -570,6 +704,93 @@ export class CawgSignoff {
     }
   }
 
+  /** `delegate` with a ZCAP: signs the capability, and waits for the service to confirm that it has it. */
+  private async grantZcap(
+    zcap: ZcapRequest,
+    attribution: Attribution,
+    onStep?: (step: SignoffStep) => void
+  ): Promise<SignoffOutcome> {
+    const { signer } = this
+    const principal = attribution === 'public' ? signer : (await this.principalKey!).signer
+    const capability = await issueZcap(zcap, principal)
+    let grant: ZcapGrant = {
+      format: 'zcap',
+      grantId: String(capability.id),
+      requestId: this.request.id,
+      connectionId: this.connection.id,
+      requesterDid: this.request.requesterDid,
+      agent: zcap.agent,
+      delegateType: zcap.delegate_type,
+      delegateName: zcap.delegate_name,
+      allowedAction: zcap.allowed_action,
+      validUntil: zcap.valid_until,
+      attribution,
+      principalKey: principal.didKey,
+      credential: capability,
+      keyId: this.certificate.keyId,
+      didKey: signer.didKey,
+      status: 'pending',
+      pendingUntil: new Date(this.request.expiresAt).toISOString(),
+      notices: [],
+      grantedAt: new Date().toISOString(),
+    }
+    const proofIds = attribution === 'public' ? ['proof'] : ['proof', 'principal-proof']
+    const prove = async (message: DidCommV2PlaintextMessage) => {
+      const proved = await attachProof(message, signer, { type: SIGNOFF_PROOF_TYPE, id: 'proof', proofIds })
+      if (attribution === 'public') return proved
+      return attachProof(proved, principal, { type: SIGNOFF_PROOF_TYPE, id: 'principal-proof', proofIds })
+    }
+    const body = {
+      challenge: this.request.challenge,
+      attribution,
+      signer_key: signer.didKey,
+      principal_key: principal.didKey,
+    }
+    const delegation = { id: 'delegation', media_type: 'application/json', data: { json: capability } }
+    await this.module.send(
+      this.agentContext,
+      this.connection,
+      {
+        type: SIGNOFF_TYPES.grant,
+        thid: this.request.id,
+        expires_time: this.deadline,
+        body,
+        attachments: [delegation, this.x5c()] as never,
+      },
+      async (addressed) => {
+        const message = await prove(addressed)
+        // Kept as it goes out: without an ack it is sent again unchanged, and the person can revoke it
+        grant = { ...grant, message }
+        await saveGrant(this.agentContext, grant)
+        return message
+      }
+    )
+    // It has signed all that it ever will
+    this.forgetPrincipalKey()
+    onStep?.('grant-sent')
+
+    const until = Math.min(Date.now() + SIGNOFF_ACK_MS, this.request.expiresAt)
+    for (;;) {
+      const received = await this.module
+        .next(this.connection.id, Math.max(0, until - Date.now()))
+        .catch((error: unknown) => {
+          if (error instanceof SignoffTimeoutError) return undefined
+          throw error
+        })
+      if (!received) return { status: 'zcap-pending', grant }
+      if (received.kind === 'problem') {
+        await updateGrant<ZcapGrant>(this.agentContext, grant.grantId, (g) => ({ ...g, status: 'failed' }))
+        throw new SignoffError(`The requester reported a problem: ${received.comment}`, received.code)
+      }
+      if (received.kind !== 'ack' || received.message.threadId !== this.request.id) continue
+      try {
+        return { status: 'zcap-granted', grant: await this.module.activateZcap(this.agentContext, received.message, grant) }
+      } catch (error) {
+        throw new SignoffError((error as Error).message, SignoffProblem.delegationInvalid)
+      }
+    }
+  }
+
   /** `accept`: countersigns the principal's delegation, and waits for the requester to put it in force. */
   private async accept(onStep?: (step: SignoffStep) => void): Promise<SignoffOutcome> {
     const signer = this.signer
@@ -614,7 +835,8 @@ export async function checkRequestMessage(
   agentContext: AgentContext,
   message: ReceivedMessage,
   trust: { resolveDid: (did: string) => Promise<Json> },
-  now = Date.now()
+  now = Date.now(),
+  accept: readonly SignoffExtra[] = []
 ) {
   const { mode, delegation, requester_did: requesterDid, x509, purpose, challenge } = message.body
   const longest = MAX_REQUEST_SECONDS[String(mode)] ?? DAY_SECONDS
@@ -634,12 +856,28 @@ export async function checkRequestMessage(
   if (typeof mode !== 'string' || !Object.hasOwn(REQUEST_SHAPES, mode)) {
     throw new SignoffRefusal(SignoffProblem.unsupportedMode, `mode \`${String(mode)}\` is not supported`)
   }
-  if (isObject(delegation) && delegation.format !== undefined) {
-    throw new SignoffRefusal(SignoffProblem.unsupportedMode, `a ${String(delegation.format)} delegation is not supported`)
+  const zcap = isObject(delegation) && delegation.format !== undefined
+  const extra = zcap ? 'zcap' : mode
+  if ((zcap || mode === 'identify' || mode === 'cosign') && !accept.includes(extra as SignoffExtra)) {
+    throw new SignoffRefusal(SignoffProblem.unsupportedMode, `\`${extra}\` is not supported`)
   }
-  message.checkShape(REQUEST_SHAPES[mode])
+  message.checkShape(zcap && mode === 'delegate' ? ZCAP_REQUEST_SHAPE : REQUEST_SHAPES[mode])
+  if (mode === 'cosign') checkNumbering(message)
   if (typeof purpose !== 'string' || typeof challenge !== 'string' || !isObject(x509)) {
     throw new MessageError('malformed', 'the request’s purpose, challenge or x509 is not what it should be')
+  }
+}
+
+/** `cosign`: the credentials are numbered from 0, and there is no agreement without its credential. */
+function checkNumbering(message: ReceivedMessage) {
+  const ids = message.attachments.map((a) => String(a.id))
+  const credentials = ids.filter((id) => id.startsWith('credential-'))
+  const missing = credentials.findIndex((_, n) => !isObject(message.json(`credential-${n}`)))
+  if (missing >= 0) throw new MessageError('malformed', `the request has no \`credential-${missing}\``)
+  const stray = ids.find((id) => id.startsWith('agreement-') && !ids.includes(id.replace('agreement', 'credential')))
+  if (stray) throw new MessageError('malformed', `the request has no credential for \`${stray}\``)
+  if (ids.includes('asset-layout') !== ids.some((id) => id.startsWith('c2pa.hash.'))) {
+    throw new MessageError('malformed', 'the evidence for the asset’s binding must come complete')
   }
 }
 
@@ -650,23 +888,25 @@ function asRefusal(error: unknown): SignoffRefusal {
   return new SignoffRefusal(expired ? SignoffProblem.expired : SignoffProblem.payloadMismatch, (error as Error).message)
 }
 
-/** Revokes a grant this wallet issued: a signed `revoke` on the connection the grant was made on. Resolves with the
- *  updated grant once the requester acks. */
-export async function revokeGrant(agentContext: AgentContext, grantId: string, reason?: string): Promise<SignoffGrant> {
-  const grant = await findGrant(agentContext, grantId)
-  if (!grant) throw new SignoffError(`No grant ${grantId} from this wallet`)
-  if (grant.status === 'revoked') return grant
+/** Asks the requester on a connection to revoke something this wallet signed, and waits until it says that it did. */
+async function requestRevocation(
+  agentContext: AgentContext,
+  signed: { connectionId: string; keyId: string; didKey: string },
+  type: string,
+  named: { grant_id: string } | { consent_id: string },
+  reason?: string
+) {
   const connection = await agentContext.dependencyManager
     .resolve(DidCommConnectionService)
-    .getById(agentContext, grant.connectionId)
+    .getById(agentContext, signed.connectionId)
   const module = agentContext.dependencyManager.resolve(CawgSignoffModule)
-  const signer = walletKeySigner(agentContext, grant.keyId, grant.didKey)
-  const body: Json = { grant_id: grantId }
-  if (reason) body.reason = reason
+  const signer = walletKeySigner(agentContext, signed.keyId, signed.didKey)
+  const [[field, id]] = Object.entries(named)
+  const body: Json = { ...named, ...(reason ? { reason } : {}) }
   const expires_time = Math.floor(Date.now() / 1000) + REVOKE_SECONDS
   module.open(connection.id)
   try {
-    const sent = await module.send(agentContext, connection, { type: SIGNOFF_TYPES.revoke, expires_time, body }, (msg) =>
+    const sent = await module.send(agentContext, connection, { type, expires_time, body }, (msg) =>
       attachProof(msg, signer, WALLET_PROOF)
     )
     for (;;) {
@@ -677,16 +917,29 @@ export async function revokeGrant(agentContext: AgentContext, grantId: string, r
       if (received.kind !== 'ack' || received.message.threadId !== sent.id) continue
       const ack = received.message
       ack.checkTimes({ deadline: expires_time })
-      ack.checkShape({ body: ['status', 'grant_id'] })
-      if (ack.body.status !== 'revoked' || ack.body.grant_id !== grantId) {
+      ack.checkShape({ body: ['status', field] })
+      if (ack.body.status !== 'revoked' || ack.body[field] !== id) {
         throw new SignoffError('The requester’s ack is not for this revocation')
       }
-      break
+      return
     }
   } finally {
     module.close(connection.id)
   }
-  const updated = await updateGrant(agentContext, grantId, (g) => ({
+}
+
+/** Revokes a grant this wallet issued, of either kind: a signed `revoke` on the connection the grant was made on. Resolves
+ *  with the updated grant once the requester acks. */
+export async function revokeGrant<T extends AnyGrant = SignoffGrant>(
+  agentContext: AgentContext,
+  grantId: string,
+  reason?: string
+): Promise<T> {
+  const grant = (await findAnyGrant(agentContext, grantId)) as T | undefined
+  if (!grant) throw new SignoffError(`No grant ${grantId} from this wallet`)
+  if (grant.status === 'revoked') return grant
+  await requestRevocation(agentContext, grant, SIGNOFF_TYPES.revoke, { grant_id: grantId }, reason)
+  const updated = await updateGrant<T>(agentContext, grantId, (g) => ({
     ...g,
     status: 'revoked',
     revokedBy: 'wallet',
@@ -694,6 +947,21 @@ export async function revokeGrant(agentContext: AgentContext, grantId: string, r
     revokedAt: new Date().toISOString(),
   }))
   return updated ?? grant
+}
+
+/** Withdraws a consent this wallet gave (`findConsents`): asks its issuer to revoke it, and resolves once the issuer says
+ *  that it did. Files already signed keep it, but verifiers see that it was withdrawn. After a timeout, ask again. */
+export async function withdrawConsent(agentContext: AgentContext, consentId: string, reason?: string): Promise<GivenConsent> {
+  const consent = await findConsent(agentContext, consentId)
+  if (!consent) throw new SignoffError(`No consent ${consentId} from this wallet`)
+  if (consent.withdrawnAt) return consent
+  if (!consent.credential.credentialStatus) {
+    throw new SignoffError('This consent was made without a way to withdraw it', SignoffProblem.revocationUnavailable)
+  }
+  await requestRevocation(agentContext, consent, SIGNOFF_TYPES.withdraw, { consent_id: consentId }, reason)
+  const withdrawn = { ...consent, withdrawnAt: new Date().toISOString() }
+  await saveConsent(agentContext, withdrawn)
+  return withdrawn
 }
 
 function unexpected(received: SignoffReceived, expected: string) {

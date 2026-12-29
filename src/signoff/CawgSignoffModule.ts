@@ -21,12 +21,22 @@ import {
 
 import { PROBLEM_REPORT_TYPE } from '../cert-enroll/protocol.js'
 import { verifyDidWebProof } from '../common/didWeb.js'
-import { DAY_SECONDS, type MessageShape, PlaintextStore, type ReceivedMessage } from '../common/messages.js'
-import { makeTrust, type StatusEntry, type Trust, type TrustOverrides } from '../common/trust.js'
+import { DAY_SECONDS, isObject, type MessageShape, PlaintextStore, type ReceivedMessage } from '../common/messages.js'
+import { makeTrust, type Trust, type TrustOverrides } from '../common/trust.js'
 import { checkGrantedDelegation } from './checks.js'
-import { findGrant, findGrants, type SignoffGrant, updateGrant } from './grants.js'
+import {
+  type AnyGrant,
+  findAnyGrant,
+  findGrants,
+  findZcapGrants,
+  grantStatusEntry,
+  isZcapGrant,
+  type SignoffGrant,
+  updateGrant,
+  type ZcapGrant,
+} from './grants.js'
 import { SignoffOutboundMessage } from './outbound.js'
-import { type Json, SIGNOFF_PIURI, SIGNOFF_PROOF_TYPE, SIGNOFF_TYPES, SignoffProblem } from './protocol.js'
+import { type Json, SIGNOFF_PIURI, SIGNOFF_PROOF_TYPE, SIGNOFF_TYPES, type SignoffExtra, SignoffProblem } from './protocol.js'
 
 /** A Sign-off message from the other side. Credo needs a class for each message it takes; what they say is read from
  *  the plaintext (see ReceivedMessage). */
@@ -60,12 +70,17 @@ export class SignoffRevokeMessage extends SignoffInboundMessage {
 }
 
 const NOTICE_SHAPE: MessageShape = { body: ['grant_id', 'asset_sha256', 'manifest_label', 'signed_at', 'agent'] }
+const ZCAP_NOTICE_SHAPE: MessageShape = {
+  body: ['grant_id', 'invocation_id', 'hard_binding', 'role', 'signed_at', 'agent'],
+}
 const REVOKE_SHAPE: MessageShape = {
   body: ['grant_id', 'request_id'],
   optionalBody: ['reason'],
   attachments: ['proof'],
 }
 const GRANTED_SHAPE: MessageShape = { body: ['status', 'grant_id'], attachments: ['delegation'] }
+/** `link_url` is only for identity cards, which this wallet does not answer with. */
+const ZCAP_GRANTED_SHAPE: MessageShape = { body: ['status', 'grant_id', 'attribution', 'delegation_url'] }
 
 /** What the requester sent in an exchange, on a connection. */
 export type SignoffReceived =
@@ -114,6 +129,14 @@ export interface SignoffGrantChangedEvent {
   metadata: { contextCorrelationId: string }
 }
 
+/** The same for a capability (`zcap`). */
+export const SIGNOFF_ZCAP_GRANT_CHANGED_EVENT = 'CawgSignoffZcapGrantChanged'
+export interface SignoffZcapGrantChangedEvent {
+  type: typeof SIGNOFF_ZCAP_GRANT_CHANGED_EVENT
+  payload: { grant: ZcapGrant; change: SignoffGrantChangedEvent['payload']['change'] }
+  metadata: { contextCorrelationId: string }
+}
+
 /** The requester sends its later messages only on the WebSocket the wallet opened, so the wallet sends on a
  *  WebSocket and asks for return routing. */
 const WEBSOCKET_ONLY = { transportPriority: { schemes: ['wss', 'ws'], restrictive: true } }
@@ -124,7 +147,7 @@ const PING_SECONDS = 300
 /** How long after the agent starts the wallet reopens its grants' connections. */
 const RECONNECT_DELAY_MS = 3_000
 
-const isOpen = (grant: SignoffGrant) => Date.parse(grant.pendingUntil ?? '') > Date.now()
+const isOpen = (grant: AnyGrant) => Date.parse(grant.pendingUntil ?? '') > Date.now()
 
 export class CawgSignoffModule implements Module {
   private readonly inboxes = new Map<string, Inbox>()
@@ -133,8 +156,12 @@ export class CawgSignoffModule implements Module {
   private readonly initialized = new WeakSet<object>()
 
   /** `trustedRoots`: base64url(SHA-256(DER)) of CAWG roots trusted for the certificates of others, besides those of the
-   *  wallet's own. `trust` replaces how DIDs are resolved and status is checked, for example in tests. */
-  public constructor(public readonly options: { trustedRoots?: string[]; trust?: TrustOverrides } = {}) {}
+   *  wallet's own. `trust` replaces how DIDs are resolved and status is checked, for example in tests. `accept`: what the
+   *  app has screens for besides sign-offs and delegation credentials (see SignoffExtra). Without it such a request is
+   *  refused, so that nobody approves what their app doesn't show. */
+  public constructor(
+    public readonly options: { trustedRoots?: string[]; trust?: TrustOverrides; accept?: readonly SignoffExtra[] } = {}
+  ) {}
 
   public trust(agentContext: AgentContext): Trust {
     return makeTrust(agentContext, this.options.trust)
@@ -263,15 +290,33 @@ export class CawgSignoffModule implements Module {
   /** Reopens the connection of every active or pending grant, so the requester can deliver what it queued. */
   public async reconnectGrants(agentContext: AgentContext) {
     const connections = agentContext.dependencyManager.resolve(DidCommConnectionService)
-    const active = (await findGrants(agentContext)).filter((g) => g.status === 'active' || (g.status === 'pending' && isOpen(g)))
+    const grants: AnyGrant[] = [...(await findGrants(agentContext)), ...(await findZcapGrants(agentContext))]
+    const active = grants.filter((g) => g.status === 'active' || (g.status === 'pending' && isOpen(g)))
     for (const connectionId of new Set(active.map((g) => g.connectionId))) {
       const connection = await connections.findById(agentContext, connectionId)
-      if (connection) await this.openSocket(agentContext, connection).catch(() => undefined)
+      if (!connection) continue
+      await this.openSocket(agentContext, connection).catch(() => undefined)
+      for (const grant of active) {
+        if (grant.connectionId !== connectionId || !isZcapGrant(grant) || grant.status !== 'pending') continue
+        await this.sendGrant(agentContext, connection, grant).catch(() => undefined)
+      }
     }
   }
 
-  private emit(agentContext: AgentContext, grant: SignoffGrant, change: SignoffGrantChangedEvent['payload']['change']) {
-    agentContext.dependencyManager.resolve(EventEmitter).emit<SignoffGrantChangedEvent>(agentContext, {
+  /** Sends a capability's `grant` as it was signed: the service answers a repeat with the same ack. */
+  public async sendGrant(agentContext: AgentContext, connection: DidCommConnectionRecord, { message }: ZcapGrant) {
+    if (message) await this.send(agentContext, connection, message as DidCommV2PlaintextMessage & { expires_time: number })
+  }
+
+  private emit(agentContext: AgentContext, grant: AnyGrant, change: SignoffGrantChangedEvent['payload']['change']) {
+    const events = agentContext.dependencyManager.resolve(EventEmitter)
+    if (isZcapGrant(grant)) {
+      return events.emit<SignoffZcapGrantChangedEvent>(agentContext, {
+        type: SIGNOFF_ZCAP_GRANT_CHANGED_EVENT,
+        payload: { grant, change },
+      })
+    }
+    events.emit<SignoffGrantChangedEvent>(agentContext, {
       type: SIGNOFF_GRANT_CHANGED_EVENT,
       payload: { grant, change },
     })
@@ -291,8 +336,24 @@ export class CawgSignoffModule implements Module {
     return updated ?? grant
   }
 
+  /** Checks the ack to a capability against the grant it answers, and makes the grant active. Throws with the reason if it
+   *  doesn't hold: the grant then stays pending, since the service may have it. */
+  public async activateZcap(agentContext: AgentContext, ack: ReceivedMessage, grant: ZcapGrant): Promise<ZcapGrant> {
+    ack.checkTimes({ deadline: Date.parse(grant.pendingUntil ?? '') / 1000 })
+    ack.checkShape(ZCAP_GRANTED_SHAPE)
+    const { status, grant_id, attribution, delegation_url: delegationUrl } = ack.body
+    if (status !== 'granted' || grant_id !== grant.grantId) throw new Error('the ack is not for this grant')
+    if (attribution !== grant.attribution) throw new Error(`the ack says that the grant is ${String(attribution)}`)
+    if (typeof delegationUrl !== 'string' || !/^https:\/\/\S+$/.test(delegationUrl)) throw new Error('the ack has no delegation URL')
+    const updated = await updateGrant<ZcapGrant>(agentContext, grant.grantId, (g) =>
+      g.status === 'pending' ? { ...g, status: 'active', pendingUntil: undefined, message: undefined, delegationUrl } : g
+    )
+    return updated ?? grant
+  }
+
   private async pendingGrant(agentContext: AgentContext, threadId: string | undefined, connection: DidCommConnectionRecord) {
-    return (await findGrants(agentContext)).find(
+    const grants: AnyGrant[] = [...(await findGrants(agentContext)), ...(await findZcapGrants(agentContext))]
+    return grants.find(
       (g) => g.status === 'pending' && g.requestId === threadId && g.connectionId === connection.id
     )
   }
@@ -301,7 +362,10 @@ export class CawgSignoffModule implements Module {
     const grant = await this.pendingGrant(agentContext, ack.threadId, connection)
     if (!grant) return
     try {
-      this.emit(agentContext, await this.activateGrant(agentContext, ack, grant), 'granted')
+      const activated = isZcapGrant(grant)
+        ? await this.activateZcap(agentContext, ack, grant)
+        : await this.activateGrant(agentContext, ack, grant)
+      this.emit(agentContext, activated, 'granted')
     } catch (error) {
       agentContext.config.logger.warn(`CAWG Sign-off: refused an ack for ${grant.grantId}: ${(error as Error).message}`)
     }
@@ -310,17 +374,18 @@ export class CawgSignoffModule implements Module {
   private async lateProblem(agentContext: AgentContext, threadId: string | undefined, connection: DidCommConnectionRecord) {
     const grant = await this.pendingGrant(agentContext, threadId, connection)
     if (!grant) return
-    const updated = await updateGrant(agentContext, grant.grantId, (g) => ({ ...g, status: 'failed' }))
+    const updated = await updateGrant<AnyGrant>(agentContext, grant.grantId, (g) => ({ ...g, status: 'failed' }))
     if (updated) this.emit(agentContext, updated, 'failed')
   }
 
   /** A `notice` carries no proof: it counts only on the connection the grant was made on. */
   private async recordNotice(agentContext: AgentContext, notice: ReceivedMessage, connection: DidCommConnectionRecord) {
     const { logger } = agentContext.config
-    const grant = await findGrant(agentContext, String(notice.body.grant_id))
+    const grant = await findAnyGrant(agentContext, String(notice.body.grant_id))
     if (!grant || grant.connectionId !== connection.id) {
       return logger.warn(`CAWG Sign-off: notice for an unknown grant ${String(notice.body.grant_id)}`)
     }
+    if (isZcapGrant(grant)) return this.recordZcapNotice(agentContext, notice, grant)
     try {
       notice.checkTimes({ longest: DAY_SECONDS })
       notice.checkShape(NOTICE_SHAPE)
@@ -346,9 +411,38 @@ export class CawgSignoffModule implements Module {
     if (updated) this.emit(agentContext, updated, 'notice')
   }
 
+  private async recordZcapNotice(agentContext: AgentContext, notice: ReceivedMessage, grant: ZcapGrant) {
+    const { invocation_id, hard_binding, role, signed_at, agent } = notice.body
+    try {
+      notice.checkTimes({ longest: DAY_SECONDS })
+      notice.checkShape(ZCAP_NOTICE_SHAPE)
+      if ([invocation_id, role, signed_at, agent].some((value) => typeof value !== 'string')) throw new Error('a field is not text')
+      if (!isObject(hard_binding) || typeof hard_binding.url !== 'string' || typeof hard_binding.hash !== 'string') {
+        throw new Error('it does not say which file it is for')
+      }
+      if (agent !== grant.agent) throw new Error('it names another agent')
+    } catch (error) {
+      agentContext.config.logger.warn(`CAWG Sign-off: refused a notice for ${grant.grantId}: ${(error as Error).message}`)
+      return
+    }
+    const added = {
+      invocationId: invocation_id as string,
+      hardBinding: { url: hard_binding.url as string, hash: hard_binding.hash as string },
+      role: role as string,
+      signedAt: signed_at as string,
+      agent: agent as string,
+      receivedAt: new Date().toISOString(),
+    }
+    const updated = await updateGrant<ZcapGrant>(agentContext, grant.grantId, (g) => ({
+      ...g,
+      notices: [...g.notices.filter((n) => n.invocationId !== added.invocationId), added],
+    }))
+    if (updated) this.emit(agentContext, updated, 'notice')
+  }
+
   /** The requester says it revoked a grant: signed by a key that its did:web lists now, on the grant's connection. */
   private async recordRevoked(agentContext: AgentContext, revoke: ReceivedMessage, connection: DidCommConnectionRecord) {
-    const grant = await findGrant(agentContext, String(revoke.body.grant_id))
+    const grant = await findAnyGrant(agentContext, String(revoke.body.grant_id))
     if (grant?.status === 'revoked') return
     const trust = this.trust(agentContext)
     try {
@@ -372,8 +466,8 @@ export class CawgSignoffModule implements Module {
       return
     }
     // The notice says what the requester did; the status list is what others go by
-    const revokedStatus = await trust.credentialStatus(grant.credential.credentialStatus as StatusEntry)
-    const updated = await updateGrant(agentContext, grant.grantId, (g) =>
+    const revokedStatus = await trust.credentialStatus(grantStatusEntry(grant))
+    const updated = await updateGrant<AnyGrant>(agentContext, grant.grantId, (g) =>
       g.status === 'revoked'
         ? g
         : {

@@ -6,6 +6,8 @@ import { type AgentContext, Kms, X509Api, X509Certificate, X509ValidationError }
 import {
   certificateFingerprint,
   CertificateChainError,
+  certificatePolicies,
+  checkIssueBody,
   checkIssuedChain,
   pemCertificates,
 } from '../../src/cert-enroll/index.js'
@@ -84,4 +86,17 @@ describe('checkIssuedChain', () => {
       )
     ).rejects.toThrow(CertificateChainError)
   })
+})
+
+test('the certificate policy the CA names is found, also when its OID is made from a UUID', () => {
+  const leaf = X509Certificate.fromRawCertificate(leafDer)
+  const [policy] = certificatePolicies(leaf)
+  expect(policy).toMatch(/^2\.25\.\d{30,39}$/)
+  const issue = {
+    serial: leaf.data.serialNumber.toLowerCase().replace(/^0+/, ''),
+    not_after: leaf.data.notAfter.toISOString().replace(/\.\d+Z$/, 'Z'),
+  }
+  // As OpenSSL prints it
+  expect(() => checkIssueBody(leafDer, { ...issue, assurance: '2.25.9061689272360440753207303963379542560' })).not.toThrow()
+  expect(() => checkIssueBody(leafDer, { ...issue, assurance: '2.25.1' })).toThrow('policy')
 })
