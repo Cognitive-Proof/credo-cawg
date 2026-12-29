@@ -237,13 +237,14 @@ and did-com-o-tron run in Bifold's `e2e/didcomm-v2`.
 
 ## Install and release
 
-The package is private, on GitHub Packages. In the project that uses it, put this in `.npmrc`, with a GitHub token that
-has `read:packages` in `NODE_AUTH_TOKEN`:
+Install it from its [GitHub release](https://github.com/Cognitive-Proof/credo-cawg/releases), which needs no token:
 
-```ini
-@cognitive-proof:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```bash
+npm install https://github.com/Cognitive-Proof/credo-cawg/releases/download/v0.5.0/cognitive-proof-credo-cawg-0.5.0.tgz
 ```
 
+It is also on GitHub Packages, as a private package: that takes a GitHub token with `read:packages`.
+
 To release: `npm version <version>` and push the commit and its tag. The workflow tests it, publishes it, and installs
-what was published. A version with a `-` in it gets the `next` tag instead of `latest`.
+what was published. A version with a `-` in it gets the `next` tag instead of `latest`. Then attach the package to a
+GitHub release of the tag, with the name that `npm pack` gives it, for those without a token.
