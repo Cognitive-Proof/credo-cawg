@@ -206,7 +206,7 @@ An exchange is kept in memory, and its messages go over the WebSocket the wallet
 start to end. The wallet's certificate is checked (its root, validity, revocation, key and usage) and so is every
 signature; validating the finished file is the service's.
 
-## Since 0.4.0
+## From 0.4 to 0.5
 
 - New: renewal, revocation, `identify`, `cosign`, ZCAP grants and `withdraw`, as above. `SignoffMode` and `SignoffOutcome`
   have more members, so a `switch` over them that must be complete needs more cases.
